@@ -90,10 +90,10 @@ class GumModule : public zygisk::ModuleBase {
             return;
         }
 
-        // Kill switch + allowlist: if scripts/global.js is missing or the
-        // package is not listed in the runtime allowlist file, do NOTHING
-        // (no maps hide, no LSPlant init, no injection, no gum/QJS) and
-        // unload the module.
+        // Allowlist gate: if the package is not listed in the runtime
+        // allowlist file, do NOTHING (no maps hide, no LSPlant init, no
+        // injection, no gum/QJS) and unload the module. global.js is NOT
+        // an activation gate -- a missing script only skips the JS part.
         if (!gum_should_activate(app_name)) {
             this->api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;

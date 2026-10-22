@@ -527,11 +527,6 @@ static void inject_libs(target_config cfg, pid_t pid) {
 }
 
 bool gum_should_activate(std::string const &app_name) {
-    if (access((project_paths().scripts + "/global.js").c_str(), R_OK) != 0) {
-        LOGI("activation skipped for %s: missing scripts/global.js (kill switch)", app_name.c_str());
-        return false;
-    }
-
     // Build-time denylist -- baked in from denylist.txt (build.ps1 ->
     // denylist_gen.h). Edit denylist.txt + rebuild to change. Independent
     // of the phone's runtime allowlist below.

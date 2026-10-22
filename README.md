@@ -39,6 +39,19 @@ zip, audits, `build-cmake*/`, `frida-gum-built{,-armv7}/` devkits); `scripts/out
 is **not** ignored — compiled
 scripts are committed; `helper/libs/` (downloaded dependencies, see below).
 
+## Clone
+
+```powershell
+git clone git@github.com:staleroot/fkiab-zygisk.git
+cd fkiab-zygisk
+# init only the submodules the build needs (lsplant's test-only
+# lsparself/lsprism are unreachable and not required):
+git submodule update --init -- external/gumjs external/dobby external/lsplant external/xdl
+git -C external/lsplant submodule update --init -- lsplant/src/main/jni/external/dex_builder
+git -C external/lsplant/lsplant/src/main/jni/external/dex_builder submodule update --init -- external/parallel_hashmap
+# build.ps1 verifies the pinned SHAs of all of the above on every build.
+```
+
 ## Prerequisites
 
 Host (Windows 10/11, PowerShell 5.1 — tested on Windows with):
@@ -78,11 +91,6 @@ Expected layout: `helper/libs/dexkit-2.3.0.aar`,
 ## Build
 
 ```powershell
-git clone --recurse-submodules git@github.com:staleroot/fkiab-zygisk.git
-cd fkiab-zygisk
-# submodules: build.ps1 pins the nested dex_builder/parallel_hashmap commits
-# on every build (nothing to do).
-
 # 1) frida-gum devkit (once per gumjs update) — WSL:
 #    export ANDROID_NDK_ROOT=/path/to/android-ndk-r29
 ./tools/build-frida-gum-devkit.sh /mnt/<path>/fkiab-zygisk/external/gumjs android-arm64
@@ -172,8 +180,8 @@ Java.perform(function () {
 ```
 
 Per-app scripts in `scripts/*.js` are compiled with frida-compile and loaded
-by package name; `scripts/out/global.js` is the always-on entry (missing
-`global.js` = module stays off, by design — kill switch).
+by package name; `scripts/out/global.js` is the always-on entry (a missing
+`global.js` only skips the JS script — the module itself stays active).
 
 ## Verify / logs
 

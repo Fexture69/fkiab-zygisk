@@ -23,7 +23,8 @@
 
 // Compiled scripts are shipped by build.ps1 (out/module/scripts) and installed
 // by install.sh into project_paths().scripts. No embedded fallback: if
-// global.js is absent gum must never start (kill switch).
+// global.js is absent the JS script is skipped, but the module stays fully
+// active (hooks/injection/LSPlant/dexkit all still run).
 
 #include <atomic>
 
@@ -97,8 +98,8 @@ static void replace_all(std::string &s, const std::string &from, const std::stri
 // Load compiled scripts/global.js and substitute the composition markers:
 //   APP_SCRIPT_GOES_HERE  <- scripts/<package>.js   (empty if no such file)
 //   USER_SCRIPT_GOES_HERE <- scripts/user_script.js (empty if no such file)
-// Returns "" if global.js is missing/empty -> caller must return BEFORE any
-// QJS/gum init (kill switch, no embedded payload fallback).
+// Returns "" if global.js is missing/empty -> caller skips the script (no
+// QJS/gum init for the JS part; module-level hooks stay active).
 static std::string load_script_source() {
     const std::string scripts_dir = project_paths().scripts;
     const std::string global_js = scripts_dir + "/global.js";
@@ -123,7 +124,8 @@ static std::string load_script_source() {
 }
 
 static void gum_run_sync_impl() {
-    // Load/compose first: an absent global.js must stop us before ANY QJS init.
+    // Load/compose first: an absent global.js skips only the JS script,
+    // never the rest of the module.
     std::string source = load_script_source();
     if (source.empty()) {
         return;

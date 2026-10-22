@@ -20,12 +20,13 @@ void *stage_and_open(std::string const &src_lib_path, std::string const &logCont
 
 bool check_and_inject(std::string const &app_name);
 
-// Activation gates (checked before ANY init for this package):
-//  - <device_base>/scripts/global.js must exist and be readable
-//    (kill switch: absent -> gum never starts, no embedded fallback)
+// Activation gate (checked before ANY init for this package):
 //  - app_name must be listed in the runtime allowlist file (opt-in:
 //    nothing runs for an unlisted app -- no hide, no LSPlant, no
 //    inject, no gum)
+// <device_base>/scripts/global.js is NOT an activation gate: if it is
+// missing the module still fully activates and only the JS script is
+// skipped at load time.
 bool gum_should_activate(std::string const &app_name);
 
 #endif  // GUMJS_INJECT_H
