@@ -649,12 +649,6 @@ public final class Strings {
         }, 91);
     }
 
-    public static String FRIDA_V() {
-        return dec(new int[] {
-            107, 127, 100, 105, 108, 23, 123,
-        }, 45);
-    }
-
     public static String __A_Z__() {
         return dec(new int[] {
             217, 220, 198, 170, 221, 218, 168,
@@ -892,20 +886,6 @@ public final class Strings {
         return dec(new int[] {
             3, 14, 12, 4, 7,
         }, 101);
-    }
-
-    public static String Connected_to_Xposed_service__() {
-        return dec(new int[] {
-            83, 127, 126, 126, 117, 115, 100, 117, 116, 48, 100, 127, 48, 72, 96, 127, 99, 117, 116, 48,
-            99, 117, 98, 102, 121, 115, 117, 42, 48,
-        }, 16);
-    }
-
-    public static String Not_connected_to_Xposed_service_() {
-        return dec(new int[] {
-            14, 47, 52, 96, 35, 47, 46, 46, 37, 35, 52, 37, 36, 96, 52, 47, 96, 24, 48, 47,
-            51, 37, 36, 96, 51, 37, 50, 54, 41, 35, 37, 110,
-        }, 64);
     }
 
 }

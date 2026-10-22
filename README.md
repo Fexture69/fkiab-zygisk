@@ -30,7 +30,6 @@ external/              submodules: gumjs (staleroot/frida-gum) + dobby + lsplant
                        (staleroot forks, source changes are commits there), xdl
                        (upstream)
 tools/                 build helpers (frida-gum devkit script, ps1 tool resolvers)
-denylist.txt           build-time package denylist (baked into the .so)
 module.prop            Magisk module metadata (id=fkiab)
 ```
 
@@ -163,7 +162,6 @@ su -c 'vi /data/local/fkiab/target_packages.txt'   # path from config/project.co
 
 One package name per line, `#` comments. Only listed packages are activated;
 anything else is skipped (`activation skipped ... not in .../target_packages.txt`).
-Build-time exclusions live in `denylist.txt` (baked — edit + rebuild).
 
 ### user_script.js (raw, survives both install flows)
 

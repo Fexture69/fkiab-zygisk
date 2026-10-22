@@ -29,7 +29,7 @@ class GumModule : public zygisk::ModuleBase {
         // A5: user-apps-only gate, decided here while we still have zygote
         // creds. NOTE: this process canNOT read the device_base dir here
         // (SELinux: zygote -> shell_data_file:dir search denied -- proven by
-        // avc logs), so the runtime allowlist/denylist checks run in
+        // avc logs), so the runtime allowlist check runs in
         // postAppSpecialize (app domain CAN read it for untrusted apps).
         // /data/system/packages.xml IS readable here (system_data_file).
         if (!args || !args->nice_name || !this->env) return;

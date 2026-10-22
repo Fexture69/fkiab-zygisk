@@ -22,7 +22,6 @@
 
 #include "child_gating.h"
 #include "config.h"
-#include "denylist_gen.h"
 #include "gum_runner.h"
 #include "java_bridge.h"
 #include "log.h"
@@ -527,17 +526,6 @@ static void inject_libs(target_config cfg, pid_t pid) {
 }
 
 bool gum_should_activate(std::string const &app_name) {
-    // Build-time denylist -- baked in from denylist.txt (build.ps1 ->
-    // denylist_gen.h). Edit denylist.txt + rebuild to change. Independent
-    // of the phone's runtime allowlist below.
-
-    for (size_t i = 0; i < kHardDisabledCount; i++) {
-        if (app_name == kHardDisabled[i]) {
-            LOGI("activation skipped for %s: denylist (build-time)", app_name.c_str());
-            return false;
-        }
-    }
-
     // Runtime allowlist -- ONLY packages listed in the allowlist file are
     // activated (opt-in). One package per line, '#' starts a comment.
     // The installer seeds a default entry if the file is missing.
