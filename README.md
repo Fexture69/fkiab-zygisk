@@ -49,6 +49,8 @@ cd fkiab-zygisk
 git submodule update --init -- external/gumjs external/dobby external/lsplant external/xdl
 git -C external/lsplant submodule update --init -- lsplant/src/main/jni/external/dex_builder
 git -C external/lsplant/lsplant/src/main/jni/external/dex_builder submodule update --init -- external/parallel_hashmap
+# gumjs's own build tooling (releng + meson) -- required for the devkit build:
+git -C external/gumjs submodule update --init --recursive
 # build.ps1 verifies the pinned SHAs of all of the above on every build.
 ```
 
