@@ -1,0 +1,104 @@
+#!/system/bin/sh
+set -e
+# Debug (adb) installer -- runs on the device after install-debug.ps1 has
+# cleared @DEVICE_BASE@ and pushed the staging tree to @DEVICE_BASE@/data.
+# Paths are baked at build time from config/project.conf (@TOKENS@ are
+# substituted by build.ps1 into out/module/install.sh).
+DATA=@DEVICE_BASE@/data
+CFG=@DEVICE_BASE@
+MOD=/data/adb/modules/fkiab
+
+# Runtime allowlist: only packages listed here are activated (opt-in).
+# Created empty on first install; never overwritten afterwards.
+rm -f "$CFG/disabled.txt"  # legacy blocklist -- replaced by the allowlist
+if [ ! -f "$CFG/@ALLOWLIST@" ]; then
+    echo "# one package per line, '#' starts a comment" > "$CFG/@ALLOWLIST@"
+    echo "created empty @ALLOWLIST@ -- add your target package(s)"
+fi
+chmod 644 "$CFG/@ALLOWLIST@"
+
+# Remove module dirs from older installs of THIS project (same 'name' but a
+# different id) so two zygisk modules never load side by side.
+for d in /data/adb/modules/*; do
+    [ -f "$d/module.prop" ] || continue
+    _id=$(sed -n 's/^id=//p' "$d/module.prop")
+    _name=$(sed -n 's/^name=//p' "$d/module.prop")
+    if [ "$_name" = "fkiab-zygisk" ] && [ "$_id" != "fkiab" ]; then
+        rm -rf "$d"
+        echo "removed stale module dir: $d"
+    fi
+done
+
+# DexKit 2.3.0: the prebuilt libdexkit.so plus its Kotlin API dex. All
+# .so/.dex payloads live in $CFG/libs/. They must land where the app uid can
+# read them -- /data/adb is 0700, so the module directory itself is invisible
+# to the target process. The .so is staged into the app's code_cache at
+# runtime before dlopen (see stage_and_open).
+ABI=$(getprop ro.product.cpu.abi)
+mkdir -p "$CFG/libs"
+rm -f "$CFG/libs"/*.so "$CFG/libs"/*.dex
+if [ -f "$DATA/libs/$ABI/libdexkit.so" ]; then
+    cp "$DATA/libs/$ABI/libdexkit.so" "$CFG/libs/libdexkit.so"
+    chmod 755 "$CFG/libs/libdexkit.so"
+    echo "installed libs/libdexkit.so ($ABI)"
+elif [ -f "$DATA/libdexkit.so" ]; then
+    cp "$DATA/libdexkit.so" "$CFG/libs/libdexkit.so"
+    chmod 755 "$CFG/libs/libdexkit.so"
+    echo "installed libs/libdexkit.so (legacy flat staging)"
+else
+    echo "WARN: libdexkit.so missing for $ABI"
+fi
+if [ -f "$DATA/libs/dexkit.dex" ]; then
+    cp "$DATA/libs/dexkit.dex" "$CFG/libs/dexkit.dex"
+    chmod 644 "$CFG/libs/dexkit.dex"
+    echo "installed libs/dexkit.dex"
+elif [ -f "$DATA/dexkit.dex" ]; then
+    cp "$DATA/dexkit.dex" "$CFG/libs/dexkit.dex"
+    chmod 644 "$CFG/libs/dexkit.dex"
+    echo "installed libs/dexkit.dex (legacy flat staging)"
+else
+    echo "WARN: dexkit.dex missing"
+fi
+
+# Compiled JS scripts (user: cd scripts && npm ci && node build.js; build.ps1
+# ships them into out/module/scripts). Kill switch: no global.js -> gum never
+# starts, so a missing payload leaves the whole module OFF.
+# user_script.js is NOT built on the PC: the user places it raw in the
+# staging scripts dir and this installer copies it through untouched; an
+# on-device copy already present is preserved across reinstalls.
+US_KEEP=$CFG/.user_script.keep
+[ -f "$CFG/scripts/user_script.js" ] && cp "$CFG/scripts/user_script.js" "$US_KEEP"
+rm -f "$CFG/script.js" 2>/dev/null || true  # legacy single-file override
+mkdir -p "$CFG/scripts"
+rm -f "$CFG/scripts"/*.js
+if [ -f "$DATA/scripts/global.js" ]; then
+    cp "$DATA/scripts"/*.js "$CFG/scripts/"
+    echo "installed scripts:"
+    ls -la "$CFG/scripts"
+else
+    echo "WARN: scripts/global.js missing -- module will stay OFF (kill switch)"
+fi
+if [ -f "$US_KEEP" ]; then
+    [ -f "$CFG/scripts/user_script.js" ] || cp "$US_KEEP" "$CFG/scripts/user_script.js"
+    rm -f "$US_KEEP"
+fi
+
+rm -rf "$MOD"
+mkdir -p "$MOD/zygisk"
+cp "$DATA/module.prop" "$MOD/"
+cp "$DATA/zygisk/arm64-v8a.so" "$MOD/zygisk/"
+cp "$DATA/zygisk/armeabi-v7a.so" "$MOD/zygisk/"
+chown -R root:root "$MOD"
+chmod 644 "$MOD/module.prop"
+chmod 644 "$MOD/zygisk"/*.so
+
+# Runtime dirs must be traversable+readable by the app uid; payload stays
+# root-owned.
+chmod 755 "$CFG" "$CFG/scripts" "$CFG/libs"
+chmod 644 "$CFG/@ALLOWLIST@" 2>/dev/null || true
+chmod 644 "$CFG/scripts"/*.js "$CFG/libs"/* 2>/dev/null || true
+
+echo === $CFG:
+ls -la "$CFG"
+echo === module:
+ls -la "$MOD" "$MOD/zygisk"

@@ -1,0 +1,12 @@
+[submodule "external/gumjs"]
+	path = external/gumjs
+	url = git@github.com:staleroot/frida-gum.git
+[submodule "external/dobby"]
+	path = external/dobby
+	url = git@github.com:staleroot/Dobby.git
+[submodule "external/xdl"]
+	path = external/xdl
+	url = https://github.com/hexhacking/xDL.git
+[submodule "external/lsplant"]
+	path = external/lsplant
+	url = git@github.com:staleroot/LSPlant.git

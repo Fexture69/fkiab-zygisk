@@ -1,0 +1,21 @@
+{
+  "name": "fkiab-scripts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.js",
+    "build:all": "node build.js --all"
+  },
+  "dependencies": {
+    "frida-il2cpp-bridge": "^0.14.0"
+  },
+  "devDependencies": {
+    "frida-compile": "19.0.5"
+  },
+  "overrides": {
+    "frida": "17.18.0"
+  },
+  "allowScripts": {
+    "frida@17.18.0": true
+  }
+}
