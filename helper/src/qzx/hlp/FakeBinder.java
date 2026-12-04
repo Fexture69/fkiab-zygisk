@@ -113,7 +113,10 @@ public final class FakeBinder extends Binder implements IInterface {
                     prefs.edit().putString(purchaseToken, prefsData.toString()).commit();
 
                     Intent intent = new Intent();
-                    intent.setComponent(new ComponentName(Strings.com_fuck_iab(), "fh.d"));
+                    // The activity we spoof lives in the companion app, not in a
+                    // bundled Xposed module, so its package/class are the app's own.
+                    intent.setComponent(
+                            new ComponentName(Strings.companion_pkg(), Strings.fake_billing()));
                     intent.putExtra(Strings.data(), dataString);
                     intent.putExtra(Strings.signature(), signature);
 

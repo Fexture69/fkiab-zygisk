@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdarg>
@@ -19,7 +20,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
 #include "child_gating.h"
 #include "config.h"
 #include "gum_runner.h"
@@ -528,20 +528,15 @@ static void inject_libs(target_config cfg, pid_t pid) {
 bool gum_should_activate(std::string const &app_name) {
     // Runtime allowlist -- ONLY packages listed in the allowlist file are
     // activated (opt-in). One package per line, '#' starts a comment.
-    // The installer seeds a default entry if the file is missing.
-    std::ifstream f(project_paths().allowlist);
-    if (!f) {
+    // The installer seeds the file (header comment only) if it is missing.
+    std::vector<std::string> packages;
+    if (!read_name_list(project_paths().allowlist, packages)) {
         LOGI("activation skipped for %s: missing %s", app_name.c_str(),
              project_paths().allowlist.c_str());
         return false;
     }
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
-        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
-        if (line.empty() || line.front() == '#') continue;
-        if (line == app_name) return true;
+    if (std::find(packages.begin(), packages.end(), app_name) != packages.end()) {
+        return true;
     }
     LOGI("activation skipped for %s: not in %s", app_name.c_str(),
          project_paths().allowlist.c_str());

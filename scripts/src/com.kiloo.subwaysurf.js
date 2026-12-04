@@ -1,3 +1,5 @@
+// description: waits for libil2cpp.so to be loaded and hooks the Unity/il2cpp entry points of Subway Surfers
+// modified-at: 22/10/2026 19:03
 const observer = Process.attachModuleObserver({
     onAdded(module) {
         if (module.name === "libil2cpp.so") {

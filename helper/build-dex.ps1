@@ -29,8 +29,11 @@ foreach ($j in @($DEXKIT_JAR, $KT_STDLIB, $FLATBUFFERS)) {
     if (Test-Path $j) { $cpParts += $j } else { Write-Warning "compile classpath missing: $j" }
 }
 $cp = $cpParts -join ';'
-& $JAVAC -source 8 -target 8 -cp $cp -d $CLASSES $javaFiles
-if ($LASTEXITCODE -ne 0) { throw "javac failed" }
+# Compile. javac warns on stderr ("-source 8" bootstrap notice), so route it
+# through cmd: PS5.1 turns redirected native stderr into an error under
+# $ErrorActionPreference=Stop (same trick as the git and d8 calls in build.ps1).
+$javacOut = cmd /c "`"$JAVAC`" -source 8 -target 8 -cp `"$cp`" -d `"$CLASSES`" $($javaFiles -join ' ') 2>&1"
+if ($LASTEXITCODE -ne 0) { throw "javac failed: $javacOut" }
 Write-Host "javac OK: $($javaFiles.Count) files"
 
 # DEX

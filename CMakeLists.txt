@@ -5,11 +5,12 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Debug logging switch, set by build.ps1 (-Release flips it OFF).
-# ON  -> FKIAB_DEBUG=1: log macros + flog are live (logcat + per-app
-#        fkiab.log). The lsplant static lib logs under tag GgPlant too.
+# ON  -> FKIAB_DEBUG=1: log macros + flog are live (logcat under the config's
+#        tag_native/tag_js + a per-app debug log file named by config's
+#        debug_log). The lsplant static lib logs under tag GgPlant too.
 # OFF -> every log call site compiles out (no strings, no calls); lsplant
 #        gets LOG_DISABLED. There is no runtime log switch in the binary.
-option(FKIAB_DEBUG "emit debug logging (logcat + fkiab.log)" ON)
+option(FKIAB_DEBUG "emit debug logging (logcat + per-app debug log file)" ON)
 
 if(NOT ANDROID_PLATFORM)
     set(ANDROID_PLATFORM android-26)

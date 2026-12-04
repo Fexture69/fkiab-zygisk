@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <algorithm>
 
 #include "log.h"
 #include "remapper.h"
@@ -21,10 +22,12 @@
 #include "billing.h"
 #include "project_paths.h"
 
-// Compiled scripts are shipped by build.ps1 (out/module/scripts) and installed
-// by install.sh into project_paths().scripts. No embedded fallback: if
-// global.js is absent the JS script is skipped, but the module stays fully
-// active (hooks/injection/LSPlant/dexkit all still run).
+// Compiled scripts are shipped by build.ps1 (out/module/scripts -> the module's
+// bundled dir) and installed by install.sh into project_paths().bundled. The
+// user's own scripts live side by side in project_paths().user and are composed
+// after the bundled one. No embedded fallback: if bundled global.js is absent
+// the JS script is skipped, but the module stays fully active (hooks/injection/
+// LSPlant/dexkit all still run).
 
 #include <atomic>
 
@@ -59,13 +62,28 @@ static void on_message(const gchar *message, GBytes *data, gpointer user_data) {
 
     if (type != nullptr && strcmp(type, "log") == 0) {
         const gchar *log_message = json_object_get_string_member(root, "payload");
-        flog("js: %s\n", log_message);
+        const gchar *level = json_object_has_member(root, "level")
+            ? json_object_get_string_member(root, "level")
+            : nullptr;
+        // console output always carries the JS tag, in debug and release alike.
+        if (level != nullptr &&
+            (strcmp(level, "error") == 0 || strcmp(level, "warning") == 0)) {
+            flog_js_error("%s", log_message ? log_message : "");
+        } else {
+            flog_js("%s", log_message ? log_message : "");
+        }
     } else if (type != nullptr && strcmp(type, "send") == 0) {
         const gchar *payload = json_object_get_string_member(root, "payload");
         flog("send: %s\n", payload);
         if (payload != nullptr && strcmp(payload, "ready") == 0) {
             g_js_ready.store(true, std::memory_order_relaxed);
         }
+    } else if (type != nullptr && strcmp(type, "error") == 0) {
+        // Uncaught script exception -- always visible, release included.
+        const gchar *desc = json_object_has_member(root, "description")
+            ? json_object_get_string_member(root, "description")
+            : nullptr;
+        flog_js_error("%s", desc ? desc : message);
     } else {
         flog("msg: %s\n", message);
     }
@@ -95,28 +113,71 @@ static void replace_all(std::string &s, const std::string &from, const std::stri
     }
 }
 
-// Load compiled scripts/global.js and substitute the composition markers:
-//   APP_SCRIPT_GOES_HERE  <- scripts/<package>.js   (empty if no such file)
-//   USER_SCRIPT_GOES_HERE <- scripts/user_script.js (empty if no such file)
-// Returns "" if global.js is missing/empty -> caller skips the script (no
-// QJS/gum init for the JS part; module-level hooks stay active).
+// A name listed in one of the disabled files switches that script off.
+// Absent file = nothing disabled.
+static bool script_disabled(const std::string &list_path, const std::string &name) {
+    std::vector<std::string> names;
+    if (!read_name_list(list_path, names)) {
+        return false;
+    }
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+// Load bundled global.js and substitute the composition markers with the
+// per-package scripts -- bundled first, the user's own script appended after
+// it (one script dir never hides the other):
+//   APP_SCRIPT_GOES_HERE  <- bundled/<package>.js (empty if absent/disabled)
+//   USER_SCRIPT_GOES_HERE <- user/<package>.js + user/<user_script>.js
+//                            (the catch-all user script runs for EVERY allowlisted
+//                            app, after that app's own script; empty if absent,
+//                            either one empty when switched off)
+// Returns "" if the JS layer is off: bundled global.js missing (kill switch) or
+// 'global' listed in bundled/disabled.txt -> caller skips the script (no QJS/
+// gum init; module-level hooks stay active).
 static std::string load_script_source() {
-    const std::string scripts_dir = project_paths().scripts;
-    const std::string global_js = scripts_dir + "/global.js";
+    const std::string global_js = project_paths().bundled + "/global.js";
     std::string source;
     if (!read_file_limited(global_js.c_str(), source)) {
         flog("missing %s -- gum not started\n", global_js.c_str());
         return "";
     }
+    if (script_disabled(project_paths().disabled_bundled, "global")) {
+        flog("global script switched off in %s -- gum not started\n",
+             project_paths().disabled_bundled.c_str());
+        return "";
+    }
 
     std::string app_js;
     std::string user_js;
-    std::string app_path = scripts_dir + "/" + g_package + ".js";
-    bool has_app = read_file_limited(app_path.c_str(), app_js);
-    read_file_limited((scripts_dir + "/user_script.js").c_str(), user_js);
+    std::string every_js;
+    bool has_app = false;
+    if (!script_disabled(project_paths().disabled_bundled, g_package)) {
+        has_app = read_file_limited((project_paths().bundled + "/" + g_package + ".js").c_str(), app_js);
+    } else {
+        flog("bundled script for %s switched off\n", g_package.c_str());
+    }
+    if (!script_disabled(project_paths().disabled_user, g_package)) {
+        read_file_limited((project_paths().user + "/" + g_package + ".js").c_str(), user_js);
+    } else {
+        flog("user script for %s switched off\n", g_package.c_str());
+    }
 
-    flog("compose global=%zu app=%s(%s,%zu) user=%zu\n", source.size(),
-         g_package.c_str(), has_app ? "hit" : "miss", app_js.size(), user_js.size());
+    // the catch-all user script runs for every allowlisted app, after the app's
+    // own user script; it is switched off by its own name in user/disabled.txt
+    bool has_every = false;
+    if (!script_disabled(project_paths().disabled_user, project_paths().user_script_name)) {
+        has_every = read_file_limited(project_paths().user_script_js.c_str(), every_js);
+    } else {
+        flog("catch-all user script switched off\n");
+    }
+    if (!user_js.empty() && !every_js.empty()) {
+        user_js += "\n";
+    }
+    user_js += every_js;
+
+    flog("compose global=%zu app=%s(%s,%zu) user=%zu every=%s,%zu\n", source.size(),
+         g_package.c_str(), has_app ? "hit" : "miss", app_js.size(), user_js.size(),
+         has_every ? "hit" : "miss", every_js.size());
 
     replace_all(source, "APP_SCRIPT_GOES_HERE", app_js);
     replace_all(source, "USER_SCRIPT_GOES_HERE", user_js);
@@ -124,10 +185,53 @@ static std::string load_script_source() {
 }
 
 static void gum_run_sync_impl() {
-    // Load/compose first: an absent global.js skips only the JS script,
-    // never the rest of the module.
+    // Load/compose first. An absent global.js skips ONLY the JS script
+    // layer (gum/QJS init, script load, ready latch, message pump).
+    // Everything else -- java_bridge, helper, dexkit chain, billing --
+    // initializes either way.
     std::string source = load_script_source();
+
+    // Java-side init: always. JB_init captures the app ClassLoader chain
+    // and sets up the helper (qzx.hlp.*) used by billing and by the
+    // payload's Java.use() calls.
+    typedef jint (*GetCreatedVMsFn)(JavaVM **, jsize, jsize *);
+    GetCreatedVMsFn get_vms = (GetCreatedVMsFn)gj_sym("libart.so",
+        "JNI_GetCreatedJavaVMs");
+    JavaVM *vm = nullptr;
+    jsize n = 0;
+    JNIEnv *genv = nullptr;
+    bool jb_ok = false;
+    if (get_vms && get_vms(&vm, 1, &n) == JNI_OK && vm && n > 0) {
+        JNIEnv *env = nullptr;
+        vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+        if (!env) vm->AttachCurrentThread(&env, nullptr);
+        if (env) {
+            genv = env;
+            flog("initializing java_bridge for %s\n", g_package.c_str());
+            if (!JB_init(env)) {
+                flog("JB_init failed\n");
+            } else {
+                jb_ok = true;
+                flog("java_bridge ready (hooks installed by JS payload)\n");
+            }
+        }
+    } else {
+        flog("JNI_GetCreatedJavaVMs failed n=%d vm=%p\n", (int)n, vm);
+    }
+
+    // Billing hands off to the helper dex (qzx.hlp.IabModule). Independent
+    // of the JS payload: when global.js is absent this path runs billing
+    // and returns without touching gum/QJS; when a script loads, billing
+    // runs after script load (below) so the JS hooks claim their
+    // java_bridge slots first.
     if (source.empty()) {
+        if (jb_ok && genv) {
+            flog("billing_init begin (no script)\n");
+            if (!billing_init(genv)) flog("billing_init failed\n");
+        }
+        // No script: skip gum/QJS entirely. No backend, no ready latch
+        // (nothing can send("ready")), no pump thread -- zero waiting.
+        g_sanitize_stop_cloaking.store(true, std::memory_order_relaxed);
         return;
     }
 
@@ -164,34 +268,6 @@ static void gum_run_sync_impl() {
     }
 
     gum_script_set_message_handler(script, on_message, nullptr, nullptr);
-
-    // Java hooks via java_bridge framework — MUST run before
-    // gum_script_load_sync because the payload's top-level Java.use()
-    // calls need g_appClassLoader + helper ready.
-    typedef jint (*GetCreatedVMsFn)(JavaVM **, jsize, jsize *);
-    GetCreatedVMsFn get_vms = (GetCreatedVMsFn)gj_sym("libart.so",
-        "JNI_GetCreatedJavaVMs");
-    JavaVM *vm = nullptr;
-    jsize n = 0;
-    JNIEnv *genv = nullptr;
-    bool jb_ok = false;
-    if (get_vms && get_vms(&vm, 1, &n) == JNI_OK && vm && n > 0) {
-        JNIEnv *env = nullptr;
-        vm->GetEnv((void **)&env, JNI_VERSION_1_6);
-        if (!env) vm->AttachCurrentThread(&env, nullptr);
-        if (env) {
-            genv = env;
-            flog("initializing java_bridge for %s\n", g_package.c_str());
-            if (!JB_init(env)) {
-                flog("JB_init failed\n");
-            } else {
-                jb_ok = true;
-                flog("java_bridge ready (hooks installed by JS payload)\n");
-            }
-        }
-    } else {
-        flog("JNI_GetCreatedJavaVMs failed n=%d vm=%p\n", (int)n, vm);
-    }
 
     gum_script_load_sync(script, nullptr);
 

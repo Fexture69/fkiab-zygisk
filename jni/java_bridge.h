@@ -15,7 +15,8 @@ bool JB_init(JNIEnv *env);
 // the helper runtime (dexkit loader + Hooker only, no DexKit natives), and
 // hooks onCreate()V with a log-only C callback that runs the original.
 // Attach-safe: may be called from a thread without a JNIEnv. Returns true if
-// the hook was installed (it can still miss the window -- see fkiab.log).
+// the hook was installed (it can still miss the window -- see the per-app debug
+// log file).
 bool JB_early_app_oncreate(void);
 
 // Step-1b probe: hook android.app.Instrumentation.callApplicationOnCreate

@@ -52,6 +52,30 @@ function Resolve-D8 {
     throw "d8.bat not found in <SDK>\build-tools. Install Android SDK Build-Tools (see README)."
 }
 
+# apksigner from the SDK build-tools, and the JDK root its .bat needs as
+# JAVA_HOME (the .bat looks for %JAVA_HOME%\bin\java.exe).
+function Resolve-ApkSigner {
+    $sdk = Resolve-AndroidSdk
+    if ($sdk -and (Test-Path "$sdk\build-tools")) {
+        $a = Get-ChildItem "$sdk\build-tools" -Directory | Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'apksigner.bat' } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($a) { return $a }
+    }
+    throw "apksigner.bat not found in <SDK>\build-tools. Install Android SDK build-tools (see README)."
+}
+
+function Resolve-JdkHome {
+    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+        return (Resolve-Path $env:JAVA_HOME).Path
+    }
+    $java = Get-Command java.exe -ErrorAction SilentlyContinue
+    if ($java -and ($java.Source -match '^(.*)\\bin\\java\.exe$')) {
+        return (Resolve-Path $Matches[1]).Path
+    }
+    return $null
+}
+
 function Resolve-AndroidJar {
     $sdk = Resolve-AndroidSdk
     if ($sdk -and (Test-Path "$sdk\platforms")) {

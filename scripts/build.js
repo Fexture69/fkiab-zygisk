@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { readdirSync, existsSync, unlinkSync, mkdirSync } from "node:fs";
+import { readdirSync, existsSync, unlinkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,12 +28,26 @@ function compile(packageName) {
         return;
     }
 
+    // the minifier drops comments, so the source's `// key: value` header block
+    // (name/url/author/description/version) is copied back on top of the built
+    // file: that is what the companion app reads off the device script, and it
+    // has to sit in the top comment block for the reader to find it
+    const source = readFileSync(input, "utf8");
+    const header = source.split("\n")
+        .slice(0, 40)
+        .filter(line => /^\/\/ [\w-]+: /.test(line))
+        .join("\n");
+
     console.log(`Compiling: ${packageName}`);
     if (packageName == "global") {
         // no -c: minifier would rename the APP_SCRIPT_GOES_HERE / USER_SCRIPT_GOES_HERE markers
         execSync(`npx frida-compile "${input}" -o "${output}" -S -B iife -T none`, { stdio: "inherit" });
     } else {
         execSync(`npx frida-compile "${input}" -o "${output}" -c -S -B iife -T none`, { stdio: "inherit" });
+    }
+
+    if (header) {
+        writeFileSync(output, header + "\n\n" + readFileSync(output, "utf8"));
     }
     console.log(`Built: out/${packageName}.js`);
 }
@@ -44,6 +58,11 @@ const args = process.argv.slice(2);
 // staging scripts dir (<device_base>/data/scripts/, config\project.conf);
 // install.sh copies it, the loader substitutes it as-is. Never compiled here.
 const RUNTIME_ONLY = new Set(["user_script"]);
+
+// bridge.js is a library the other scripts import: frida-compile already
+// inlines it into each of them, so shipping it as its own out/<name>.js would
+// put a dead second copy on the device (and list it as a script in the app).
+const LIBRARY_ONLY = new Set(["bridge"]);
 
 if (args.includes("--all") || args.length === 0) {
     cleanOutputDir();
@@ -58,12 +77,20 @@ if (args.includes("--all") || args.length === 0) {
             console.log(`Skipping ${f} (runtime-only, not compiled)`);
             return;
         }
+        if (LIBRARY_ONLY.has(name)) {
+            console.log(`Skipping ${f} (import library, already inside the others)`);
+            return;
+        }
         compile(name);
     });
 } else {
     args.forEach(a => {
         if (RUNTIME_ONLY.has(a)) {
             console.log(`Skipping ${a} (runtime-only, not compiled)`);
+            return;
+        }
+        if (LIBRARY_ONLY.has(a)) {
+            console.log(`Skipping ${a} (import library, already inside the others)`);
             return;
         }
         compile(a);

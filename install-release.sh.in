@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Release installer hook -- executed by Magisk/KSU after the zip has been
-# extracted to $MODPATH (module.prop + zygisk/ + scripts/ + libs/).
+# extracted to $MODPATH (module.prop + zygisk/ + scripts/ + libs/ + app/).
 # Paths are baked at build time from config/project.conf (@TOKENS@ are
 # substituted by build.ps1 into out/module/customize.sh).
 # No staging/data dir is created on the device: payloads come from $MODPATH.
@@ -11,25 +11,29 @@ if ! command -v ui_print >/dev/null 2>&1; then
     ui_print() { echo "$@"; }
 fi
 
-# First step: clear the live dir EXCEPT the allowlist and user_script.js.
-# The user script is set aside now and restored after the scripts copy below.
-# The keep file lives OUTSIDE $CFG so the sweep below cannot delete it.
-US_KEEP=$CFG.user_script.keep
-if [ -f "$CFG/scripts/user_script.js" ]; then
-    cp "$CFG/scripts/user_script.js" "$US_KEEP"
-elif [ -f "$CFG/user_script.js" ]; then
-    cp "$CFG/user_script.js" "$US_KEEP"
-fi
+# First step: clear the live dir EXCEPT the allowlist, the user's whole script
+# dir and the companion-app stamp. The bundled script dir is replaced wholesale
+# below; anything else (old layouts, stale payloads) is swept away.
+KEEP_SCRIPTS=$CFG/scripts/@SCRIPTS_USER@
 if [ -d "$CFG" ]; then
     for e in "$CFG"/* "$CFG"/.[!.]*; do
         [ -e "$e" ] || continue
         b=$(basename "$e")
         [ "$b" = "@ALLOWLIST@" ] && continue
-        [ "$b" = "user_script.js" ] && continue
+        [ "$b" = "@COMPANION_STAMP@" ] && continue
+        [ "$b" = "scripts" ] && continue
+        rm -rf "$e"
+    done
+    # Inside scripts/: the user dir survives (their scripts + their disabled
+    # file), everything else -- the bundled dir and leftovers -- is cleared.
+    for e in "$CFG"/scripts/* "$CFG"/scripts/.[!.]* "$CFG"/scripts/..[!.]*; do
+        [ -e "$e" ] || continue
+        b=$(basename "$e")
+        [ "$b" = "@SCRIPTS_USER@" ] && continue
         rm -rf "$e"
     done
 fi
-mkdir -p "$CFG/scripts" "$CFG/libs"
+mkdir -p "$CFG/scripts" "$CFG/scripts/@SCRIPTS_USER@" "$CFG/libs"
 
 # Runtime allowlist: created empty on first install; never overwritten.
 if [ ! -f "$CFG/@ALLOWLIST@" ]; then
@@ -37,6 +41,15 @@ if [ ! -f "$CFG/@ALLOWLIST@" ]; then
     ui_print "- created empty @ALLOWLIST@ -- add your target package(s)"
 fi
 chmod 644 "$CFG/@ALLOWLIST@"
+
+# Both script dirs carry a disabled list (same line format as the allowlist):
+# an entry is a script file name without .js, i.e. a package name or 'global'.
+# The bundled one ships inside the zip (so a reinstall resets it); the user
+# one is created once and never rewritten.
+if [ ! -f "$KEEP_SCRIPTS/@DISABLED@" ]; then
+    echo "# switch scripts off by file name without .js: a package name or 'global'" > "$KEEP_SCRIPTS/@DISABLED@"
+    ui_print "- created empty user @DISABLED@"
+fi
 
 # Remove module dirs from older installs of THIS project (same 'name' but a
 # different id) so two zygisk modules never load side by side.
@@ -67,27 +80,76 @@ else
     ui_print "! dexkit.dex missing"
 fi
 
-# Compiled JS scripts. Kill switch: no global.js -> gum never starts.
-# user_script.js ships nowhere: it lives only in the device's scripts dir and
-# was preserved above.
-if [ -f "$MODPATH/scripts/global.js" ]; then
-    rm -f "$CFG/scripts"/*.js
-    cp "$MODPATH/scripts"/*.js "$CFG/scripts/"
-    ui_print "- installed scripts:"
-    ls "$CFG/scripts"
+# Bundled scripts: what THIS build ships (global.js + bridge.js + the compiled
+# per-package scripts + a fresh disabled list), copied as one dir. Kill switch
+# stays: no bundled global.js -> the JS layer never starts.
+if [ -f "$MODPATH/scripts/@SCRIPTS_BUNDLED@/global.js" ]; then
+    cp -r "$MODPATH/scripts/@SCRIPTS_BUNDLED@" "$CFG/scripts/"
+    ui_print "- installed bundled scripts:"
+    ls "$CFG/scripts/@SCRIPTS_BUNDLED@"
 else
-    ui_print "! scripts/global.js missing -- module will stay OFF (kill switch)"
+    ui_print "! scripts/@SCRIPTS_BUNDLED@/global.js missing -- module will stay OFF (kill switch)"
 fi
-if [ -f "$US_KEEP" ]; then
-    [ -f "$CFG/scripts/user_script.js" ] || cp "$US_KEEP" "$CFG/scripts/user_script.js"
-    rm -f "$US_KEEP"
+
+# Companion app: the zip bundles app/companion.apk plus app/companion.ver
+# (sha256 of that apk), the apk you signed with your own key -- build.ps1
+# refuses an unsigned one, because AOSP's own activity manager is what installs
+# the package here: 'cmd package install' as root, no adb, no PC, no Magisk
+# feature. The app has no arch-specific code, so one apk covers every device.
+# The stamp under device_base records what is installed, so an unchanged app is
+# skipped and an updated zip updates the app. The apk has to sit where
+# system_server can read it (its own error hint says /data/local/tmp), so it is
+# staged there for the duration of the install.
+APP_SRC=$MODPATH/@COMPANION_DIR@
+APP_PKG=@COMPANION_PKG@
+APP_STAMP="$CFG/@COMPANION_STAMP@"
+APP_APK="$APP_SRC/companion.apk"
+APP_VER="$APP_SRC/companion.ver"
+if [ -f "$APP_APK" ]; then
+    WANT=none
+    if [ -f "$APP_VER" ]; then
+        WANT=$(cat "$APP_VER")
+    fi
+    HAVE=$(cat "$APP_STAMP" 2>/dev/null || true)
+    if [ "$WANT" = "$HAVE" ] && cmd package path "$APP_PKG" >/dev/null 2>&1; then
+        ui_print "- companion app @COMPANION_PKG@ already current"
+    else
+        TMP_APK=/data/local/tmp/@COMPANION_PKG@.apk
+        cp "$APP_APK" "$TMP_APK" || TMP_APK=
+        ok=0
+        if [ -n "$TMP_APK" ]; then
+            chmod 644 "$TMP_APK"
+            if cmd package install "$TMP_APK"; then
+                ok=1
+            else
+                # A foreign build of the same package id is installed under an
+                # unknown key: drop it and retry once.
+                ui_print "! companion install refused -- replacing the installed copy"
+                cmd package uninstall "$APP_PKG" >/dev/null 2>&1 || true
+                if cmd package install "$TMP_APK"; then
+                    ok=1
+                else
+                    ui_print "! companion app NOT installed -- install app manually"
+                fi
+            fi
+            rm -f "$TMP_APK"
+        fi
+        if [ "$ok" = 1 ]; then
+            echo "$WANT" > "$APP_STAMP"
+            chmod 644 "$APP_STAMP"
+            ui_print "- companion app @COMPANION_PKG@ installed/updated ($WANT)"
+        fi
+    fi
+else
+    ui_print "! app/companion.apk missing -- companion app not bundled"
 fi
-rm -f "$CFG/user_script.js"  # migrated into scripts/ above
 
 # Runtime dirs traversable+readable by the app uid; payload stays root-owned.
-chmod 755 "$CFG" "$CFG/scripts" "$CFG/libs"
-chmod 644 "$CFG/scripts"/*.js "$CFG/libs"/* 2>/dev/null || true
+chmod 755 "$CFG" "$CFG/scripts" "$CFG/scripts/@SCRIPTS_USER@" "$CFG/libs"
+chmod 644 "$CFG/@ALLOWLIST@" "$CFG/scripts/@SCRIPTS_USER@"/* 2>/dev/null || true
+chmod 644 "$CFG/scripts/@SCRIPTS_BUNDLED@"/* 2>/dev/null || true
+chmod 644 "$CFG/libs"/* 2>/dev/null || true
 set_perm_recursive "$MODPATH" 0 0 0755 0644 2>/dev/null || true
 
 ui_print "- live dir $CFG:"
-ls -la "$CFG"
+ls -la "$CFG" "$CFG/scripts" "$CFG/scripts/@SCRIPTS_BUNDLED@" "$CFG/scripts/@SCRIPTS_USER@"

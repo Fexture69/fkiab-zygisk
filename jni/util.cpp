@@ -25,7 +25,10 @@ void flog_init(const std::string &app_name) {
     struct stat st;
     if (stat(p, &st) != 0)
         snprintf(p, sizeof(p), "/data/data/%s/files", app_name.c_str());
-    snprintf(g_flog_path, sizeof(g_flog_path), "%s/fkiab.log", p);
+    // Own file name (KF_DEBUG_LOG from config/project.conf): the fkiab Xposed
+    // module writes its own log into the same <apk data dir>/files dir, and
+    // sharing the name would interleave two modules in one file.
+    snprintf(g_flog_path, sizeof(g_flog_path), "%s/" KF_DEBUG_LOG, p);
 }
 
 void flog_write(const char *data, int len) {
@@ -48,6 +51,39 @@ void flog(const char *fmt, ...) {
     // Mirror every line to logcat so debug builds show the full stream in
     // both sinks (file may be unavailable before flog_init).
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%.*s", n, b);
+}
+
+// Script-console line: the file keeps the old "<prefix>: <msg>\n" format, but
+// the logcat mirror carries the JS tag and only the message -- the tag already
+// names the channel, and the app's Log page separates the streams by tag.
+static void flog_js_line(int prio, const char *prefix, const char *fmt, va_list ap) {
+    char b[512];
+    int n = vsnprintf(b, sizeof(b) - 1, fmt, ap);
+    if (n <= 0) return;
+    if (n > (int)sizeof(b) - 1) n = (int)sizeof(b) - 1;
+    b[n] = '\0';
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = '\0';
+    char line[544];
+    int m = snprintf(line, sizeof(line), "%s: %s\n", prefix, b);
+    if (m > 0) {
+        if (m > (int)sizeof(line) - 1) m = (int)sizeof(line) - 1;
+        if (g_flog_path[0]) flog_write(line, m);
+    }
+    __android_log_print(prio, LOG_TAG_JS, "%s", b);
+}
+
+void flog_js(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    flog_js_line(ANDROID_LOG_INFO, "js", fmt, ap);
+    va_end(ap);
+}
+
+void flog_js_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    flog_js_line(ANDROID_LOG_ERROR, "js error", fmt, ap);
+    va_end(ap);
 }
 
 #endif  // FKIAB_DEBUG

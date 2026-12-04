@@ -1,5 +1,6 @@
 # install-debug.ps1 -- adb installer for DEBUG builds (staging-dir flow).
-# Clears <device_base> (except the allowlist + user_script.js), pushes
+# Clears <device_base> (except the allowlist + the whole scripts\user dir
+# + the companion-app stamp), pushes
 # out\module as the staging tree to <device_base>\data and runs the baked
 # install.sh on the device. All device paths come from config\project.conf
 # (parsed below) -- nothing is hardcoded.
@@ -22,6 +23,13 @@ foreach ($line in Get-Content "$ROOT\config\project.conf") {
 }
 $devBase = $conf['device_base']; if (-not $devBase) { throw "config/project.conf: missing device_base" }
 $allowlist = $conf['allowlist']; if (-not $allowlist) { throw "config/project.conf: missing allowlist" }
+$scriptsBundled = $conf['scripts_bundled']; if (-not $scriptsBundled) { throw "config/project.conf: missing scripts_bundled" }
+$scriptsUser = $conf['scripts_user']; if (-not $scriptsUser) { throw "config/project.conf: missing scripts_user" }
+$disabled = $conf['disabled']; if (-not $disabled) { throw "config/project.conf: missing disabled" }
+$companionStamp = $conf['companion_stamp']; if (-not $companionStamp) { throw "config/project.conf: missing companion_stamp" }
+$debugLog = $conf['debug_log']; if (-not $debugLog) { throw "config/project.conf: missing debug_log" }
+$tagNative = $conf['tag_native']; if (-not $tagNative) { throw "config/project.conf: missing tag_native" }
+$tagJs = $conf['tag_js']; if (-not $tagJs) { throw "config/project.conf: missing tag_js" }
 
 # ---- device selection ----
 $adbArgs = @()
@@ -38,32 +46,43 @@ Write-Host "device: $($adbArgs[1])  abi: $abi"
 # ---- artifacts ----
 $OUTM = "$ROOT\out\module"
 foreach ($req in @("$OUTM\module.prop", "$OUTM\install.sh", "$OUTM\zygisk\arm64-v8a.so",
-        "$OUTM\zygisk\armeabi-v7a.so", "$OUTM\scripts\global.js",
+        "$OUTM\zygisk\armeabi-v7a.so", "$OUTM\scripts\$scriptsBundled\global.js",
         "$OUTM\libs\$abi\libdexkit.so", "$OUTM\libs\dexkit.dex")) {
     if (-not (Test-Path $req)) { throw "missing artifact: $req -- run build.ps1 first" }
 }
 
-# ---- 1. clear <device_base> except allowlist + user_script.js ----
-# Generated as a script file (single-quoted template: the ONLY substituted
-# text is the config value; device-side shell vars never touch PS parsing).
+# ---- 1. clear <device_base> except allowlist + scripts\user + app stamp ----
+# Generated as a script file (single-quoted template: only config values are
+# substituted; device-side shell vars never touch PS parsing).
 # Guards refuse to run if the base path ever came out empty or at root.
 $clearTemplate = @'
 BASE="__DEVBASE__"
-KEEP="$BASE.user_script.keep"
+KEEP="__ALLOWLIST__"
+STAMP="__COMPANION_STAMP__"
+USER="__SCRIPTS_USER__"
 case "$BASE" in ""|"/"|"/data"|"/data/local"|"/data/local/tmp") echo "REFUSE clear base=[$BASE]" >&2; exit 9 ;; esac
-if [ -f "$BASE/scripts/user_script.js" ]; then
-    cp "$BASE/scripts/user_script.js" "$KEEP" || exit 8
-fi
+mkdir -p "$BASE/scripts" || exit 6
+# Survivors at the top level: the runtime allowlist, the whole scripts dir
+# (handled below) and the companion-app stamp. Everything else (old layouts,
+# stale payloads) is swept.
 for e in "$BASE"/* "$BASE"/.[!.]*; do
     [ -e "$e" ] || continue
     b=${e##*/}
-    case "$b" in target_packages.txt|user_script.js) continue ;; esac
+    [ "$b" = "$KEEP" ] && continue
+    [ "$b" = "$STAMP" ] && continue
+    [ "$b" = "scripts" ] && continue
     rm -rf "$e" || exit 7
 done
-if [ -f "$KEEP" ]; then
-    mkdir -p "$BASE/scripts" || exit 6
-    mv "$KEEP" "$BASE/scripts/user_script.js" || exit 5
-fi
+# Inside scripts/ only the user dir survives (their scripts + their disabled
+# file); the bundled dir is replaced wholesale by install.sh. A user_script.js
+# left at the scripts root by the pre-split layout is swept: the live catch-all
+# script lives inside user/, and keeping a dead copy would only confuse.
+for e in "$BASE"/scripts/* "$BASE"/scripts/.[!.]*; do
+    [ -e "$e" ] || continue
+    b=${e##*/}
+    [ "$b" = "$USER" ] && continue
+    rm -rf "$e" || exit 7
+done
 echo "clear-ok base=$BASE"
 exit 0
 '@
@@ -71,9 +90,9 @@ $clearLocal = "$ROOT\out\clear.sh"
 $clearRemote = '/data/local/tmp/fkiab.clear.sh'
 # strip CR: install-debug.ps1 is checked out CRLF (*.ps1 eol=crlf) so the
 # here-string carries CRLF -- Android sh rejects CR at EOL.
-$clearText = ($clearTemplate.Replace('__DEVBASE__', $devBase)) -replace "`r", ''
+$clearText = ($clearTemplate.Replace('__DEVBASE__', $devBase).Replace('__ALLOWLIST__', $allowlist).Replace('__COMPANION_STAMP__', $companionStamp).Replace('__SCRIPTS_USER__', $scriptsUser)) -replace "`r", ''
 [System.IO.File]::WriteAllText($clearLocal, $clearText)
-Write-Host "clearing $devBase (keeping $allowlist + user_script.js)"
+Write-Host "clearing $devBase (keeping $allowlist + scripts\$scriptsUser + $companionStamp)"
 Invoke-Adb @('shell', "su -c 'mkdir -p $devBase && chown shell:shell $devBase && chcon -R u:object_r:shell_data_file:s0 $devBase'")
 Invoke-Adb @('push', $clearLocal, $clearRemote)
 Invoke-Adb @('shell', "su -c 'sh $clearRemote'")
@@ -97,5 +116,6 @@ if ($Reboot) {
     Write-Host ""
     Write-Host "installed. Zygisk loads the module at boot: reboot to activate"
     Write-Host "  adb reboot     (or pass -Reboot)"
-    Write-Host "log (debug build): logcat -s Fkiab  /  <app>/files/fkiab.log"
+    Write-Host "log (debug build): logcat -v tag -s ${tagNative}:V ${tagJs}:V  /  <app>/files/$debugLog"
+    Write-Host "  (native module lines under $tagNative; script console output under $tagJs)"
 }

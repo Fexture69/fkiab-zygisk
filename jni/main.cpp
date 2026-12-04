@@ -73,8 +73,8 @@ class GumModule : public zygisk::ModuleBase {
         this->env->ReleaseStringUTFChars(args->nice_name, raw_app_name);
 
         // Apps may run in a colon-suffixed process (e.g. "pkg:worker").
-        // Config matching, fkiab.log path and code_cache staging all use the
-        // base package name.
+        // Config matching, the per-app debug log path and code_cache staging all
+        // use the base package name.
         auto colon = app_name.find(':');
         if (colon != std::string::npos) app_name.erase(colon);
 
@@ -116,8 +116,8 @@ class GumModule : public zygisk::ModuleBase {
         auto cfg = load_config(project_paths().base, app_name);
         if (cfg.has_value() && cfg->enabled) {
             LOGI("target package: hook runtime init (lite)");
-            // Enable fkiab.log from here so early lines (written on this
-            // thread before the worker starts) land in it.
+            // Enable the per-app debug log file from here so early lines (written
+            // on this thread before the worker starts) land in it.
             flog_init(app_name);
             gj_init_lsplant(env);
 

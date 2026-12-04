@@ -128,6 +128,20 @@ public final class Strings {
         }, 59);
     }
 
+    // The companion app that owns the fake billing activity.
+    public static String companion_pkg() {
+        return dec(new int[] {
+            225, 237, 239, 172, 228, 233, 235, 227, 224, 172, 248, 251,
+            229, 235, 241, 233,
+        }, 130);
+    }
+
+    public static String fake_billing() {
+        return dec(new int[] {
+            227, 226, 171, 227, 227,
+        }, 133);
+    }
+
     public static String com_fuck_iab_FakeBillingActivity() {
         return dec(new int[] {
             203, 199, 197, 134, 206, 221, 203, 195, 134, 193, 201, 202, 134, 238, 201, 195, 205, 234, 193, 196,

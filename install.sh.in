@@ -60,28 +60,30 @@ else
     echo "WARN: dexkit.dex missing"
 fi
 
-# Compiled JS scripts (user: cd scripts && npm ci && node build.js; build.ps1
-# ships them into out/module/scripts). Kill switch: no global.js -> gum never
-# starts, so a missing payload leaves the whole module OFF.
-# user_script.js is NOT built on the PC: the user places it raw in the
-# staging scripts dir and this installer copies it through untouched; an
-# on-device copy already present is preserved across reinstalls.
-US_KEEP=$CFG/.user_script.keep
-[ -f "$CFG/scripts/user_script.js" ] && cp "$CFG/scripts/user_script.js" "$US_KEEP"
-rm -f "$CFG/script.js" 2>/dev/null || true  # legacy single-file override
-mkdir -p "$CFG/scripts"
-rm -f "$CFG/scripts"/*.js
-if [ -f "$DATA/scripts/global.js" ]; then
-    cp "$DATA/scripts"/*.js "$CFG/scripts/"
-    echo "installed scripts:"
-    ls -la "$CFG/scripts"
+# Two script dirs under $CFG/scripts. 'bundled' = what THIS build ships
+# (global.js + bridge.js + the compiled per-package scripts + a fresh
+# disabled list): replaced wholesale, never merged with an older copy.
+# 'user' = the user's own scripts, installed once and never touched again.
+# Both hold a disabled file (same format as the allowlist): one script file
+# name without .js per line, i.e. a package name or 'global'.
+mkdir -p "$CFG/scripts" "$CFG/scripts/@SCRIPTS_USER@"
+rm -rf "$CFG/scripts/@SCRIPTS_BUNDLED@"
+if [ -f "$DATA/scripts/@SCRIPTS_BUNDLED@/global.js" ]; then
+    cp -r "$DATA/scripts/@SCRIPTS_BUNDLED@" "$CFG/scripts/"
+    echo "installed bundled scripts:"
+    ls "$CFG/scripts/@SCRIPTS_BUNDLED@"
 else
-    echo "WARN: scripts/global.js missing -- module will stay OFF (kill switch)"
+    echo "WARN: scripts/@SCRIPTS_BUNDLED@/global.js missing -- module will stay OFF (kill switch)"
 fi
-if [ -f "$US_KEEP" ]; then
-    [ -f "$CFG/scripts/user_script.js" ] || cp "$US_KEEP" "$CFG/scripts/user_script.js"
-    rm -f "$US_KEEP"
+if [ ! -f "$CFG/scripts/@SCRIPTS_USER@/@DISABLED@" ]; then
+    echo "# switch scripts off by file name without .js: a package name or 'global'" > "$CFG/scripts/@SCRIPTS_USER@/@DISABLED@"
+    echo "created empty user @DISABLED@"
 fi
+
+# Companion app: NOT part of the debug flow. A debug build is deployed by
+# install-debug.ps1 over adb, and you install the app itself separately
+# (Android Studio Run / adb push), so the staging tree carries no app/ dir at
+# all and nothing here touches a package. Only the release zip bundles app/.
 
 rm -rf "$MOD"
 mkdir -p "$MOD/zygisk"
@@ -94,11 +96,14 @@ chmod 644 "$MOD/zygisk"/*.so
 
 # Runtime dirs must be traversable+readable by the app uid; payload stays
 # root-owned.
-chmod 755 "$CFG" "$CFG/scripts" "$CFG/libs"
-chmod 644 "$CFG/@ALLOWLIST@" 2>/dev/null || true
-chmod 644 "$CFG/scripts"/*.js "$CFG/libs"/* 2>/dev/null || true
+chmod 755 "$CFG" "$CFG/scripts" "$CFG/scripts/@SCRIPTS_USER@" "$CFG/libs"
+chmod 644 "$CFG/@ALLOWLIST@" "$CFG/scripts/@SCRIPTS_USER@"/* 2>/dev/null || true
+chmod 644 "$CFG/scripts/@SCRIPTS_BUNDLED@"/* 2>/dev/null || true
+chmod 644 "$CFG/libs"/* 2>/dev/null || true
 
 echo === $CFG:
 ls -la "$CFG"
+echo === scripts:
+ls -la "$CFG/scripts" "$CFG/scripts/@SCRIPTS_BUNDLED@" "$CFG/scripts/@SCRIPTS_USER@"
 echo === module:
 ls -la "$MOD" "$MOD/zygisk"

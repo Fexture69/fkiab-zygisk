@@ -1,0 +1,50 @@
+plugins {
+    alias(libs.plugins.android.application)
+}
+
+android {
+    namespace 'com.fkiab.zygisk'
+    compileSdk 37
+
+    defaultConfig {
+        applicationId "com.fkiab.zygisk"
+        minSdk 26
+        targetSdk 37
+        versionCode 1
+        versionName "1.0.0"
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        release {
+            optimization {
+                enable true
+            }
+            proguardFiles 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    // no abi splits: the app carries no arch-specific code (no jniLibs), so a
+    // single universal release apk is what the module bundles
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.viewpager2:viewpager2:1.1.0")
+    implementation "androidx.fragment:fragment-ktx:1.9.0"
+    implementation "com.google.android.material:material:1.14.0"
+    implementation libs.appcompat
+
+    testImplementation "junit:junit:4.13.2"
+}

@@ -1,173 +1,79 @@
-# fkiab-zygisk
+[![Telegram Channel](https://img.shields.io/badge/Telegram-Channel-blue.svg?logo=telegram)](https://t.me/fkiab)
+[![Latest Release](https://img.shields.io/github/v/release/staleroot/fkiab-zygisk?label=Latest%20Release&color=%23ff9000)](https://github.com/staleroot/fkiab-zygisk/releases/latest)
 
-Zygisk module for scriptable in-process Java hooks: frida-gum (QuickJS) runs
-compiled JavaScript inside allowlisted target apps, with DexKit 2.3.0 for
-runtime class/method discovery and lsplant/Dobby for ART method hooking.
+# FKIAB Zygisk
 
-* Opt-in activation: only packages listed in the runtime allowlist are hooked.
-* Two install modes with the same "clear device dir except allowlist +
-  user_script.js" semantics:
-  * **debug** — adb flow (`install-debug.ps1`), full logging (logcat +
-    per-app `fkiab.log`)
-  * **release** — Magisk zip (`build.ps1 -Release`), logging compiled out of
-    the binary entirely (build audits fail if any log string survives)
-* All paths come from `config/project.conf` (build-time config); nothing
-  machine- or project-specific is hardcoded anywhere.
+A Zygisk module that runs Frida-style JavaScript inside the apps you pick:
+frida-gum (QuickJS) executes compiled scripts in the target process, DexKit
+finds obfuscated classes and methods at runtime, and lsplant + Dobby hook ART
+methods. It is the standalone sibling of the
+[FKIAB Xposed module](https://github.com/Xposed-Modules-Repo/com.fuck.iab) --
+the same idea of hooking and customizing in-app billing, with no Xposed
+framework involved.
 
-## Repository layout
+Only allowlisted packages are ever hooked; everything else boots as if the
+module were not installed.
 
-```
-build.ps1              build + package + audits (debug default, -Release for zip)
-install-debug.ps1      adb installer for debug builds
-check.ps1              tail a target app's fkiab.log (debug builds)
-config/project.conf    single source of truth: device_base, allowlist
-jni/                   native module source (C/C++)
-scripts/               JavaScript sources + frida-compile build (npm)
-helper/                helper Java -> dex, DexKit dex packaging
-install.sh.in          debug on-device installer template (baked by build.ps1)
-install-release.sh.in  release on-device installer template (baked as customize.sh)
-external/              submodules: gumjs (staleroot/frida-gum) + dobby + lsplant
-                       (staleroot forks, source changes are commits there), xdl
-                       (upstream)
-tools/                 build helpers (frida-gum devkit script, ps1 tool resolvers)
-module.prop            Magisk module metadata (id=fkiab)
-```
+## Features
 
-Generated (git-ignored): `out/` — everything generated lives here (module tree,
-zip, audits, `build-cmake*/`, `frida-gum-built{,-armv7}/` devkits); `scripts/out`
-is **not** ignored — compiled
-scripts are committed; `helper/libs/` (downloaded dependencies, see below).
+- Zygisk only -- no Xposed / LSPlant framework needed.
+- Opt-in scope: an app is hooked only while listed in the allowlist. The FK-ZG
+  app toggles it per app, and the change takes effect at the next app launch
+  -- no reboot, no reinstall.
+- Scripts are plain JavaScript (frida-compile, QuickJS). Bundled scripts ship
+  in the module; your own scripts live on-device in `scripts/user/` and are
+  never touched by installs. A bundled script and a user script for the same
+  package both run, bundled first; a catch-all `user_script.js` runs for every
+  hooked app.
+- DexKit 2.3.0 runtime discovery, lsplant + Dobby ART hooking, frida-gum
+  QuickJS -- all in one stripped `.so`.
+- Release builds are silent by design: logging is compiled out of the binary
+  (the build fails if a log string leaks) and upstream identity strings are
+  patched out of the `.so`. Script `console.log` output still flows, and the
+  FK-ZG app shows it on its Log page.
+- The companion app is installed and updated by the module itself -- on-device,
+  as root, no adb and no PC.
 
-## Clone
+## Scripts
 
-```powershell
-git clone git@github.com:staleroot/fkiab-zygisk.git
-cd fkiab-zygisk
-# init only the submodules the build needs (lsplant's test-only
-# lsparself/lsprism are unreachable and not required):
-git submodule update --init -- external/gumjs external/dobby external/lsplant external/xdl
-git -C external/lsplant submodule update --init -- lsplant/src/main/jni/external/dex_builder
-git -C external/lsplant/lsplant/src/main/jni/external/dex_builder submodule update --init -- external/parallel_hashmap
-# gumjs's own build tooling (releng + meson) -- required for the devkit build:
-git -C external/gumjs submodule update --init --recursive
-# build.ps1 verifies the pinned SHAs of all of the above on every build.
-```
-
-## Prerequisites
-
-Host (Windows 10/11, PowerShell 5.1 — tested on Windows with):
-
-| Tool | Notes |
-|---|---|
-| Android NDK | `ANDROID_NDK_ROOT` (tested: `android-ndk-r29`) |
-| Android SDK | `ANDROID_HOME` — needs **Build-Tools** (d8) and **Platforms** (android.jar) |
-| JDK 17+ | `JAVA_HOME` (tested: JDK 24), `javac`/`java` resolvable |
-| CMake | on PATH, or unpack into `tools\cmake\` (tested: 3.30 bundled) — <https://cmake.org/download/> |
-| Ninja | on PATH, or unpack into `tools\ninja\` (tested: 1.13.2) — <https://ninja-build.org/> |
-| Node.js 20+ | for `scripts/` (tested: v26), npm included |
-| adb + a rooted device | Magisk with Zygisk enabled (tested: Magisk 30.7, Android 8.1 armv7) |
-
-WSL2 (Ubuntu, for the frida-gum devkit build once):
-`ANDROID_NDK_ROOT`, `node >= 20`, `python3`, `git`, `ninja`, `pkg-config`,
-`cmake` (releng/meson fetches most of the rest).
-
-### One-time dependency fetch (`helper/libs/`, git-ignored)
-
-```powershell
-cd helper\libs
-# DexKit 2.3.0 AAR -> https://github.com/luckypray/DexKit/releases (v2.3.0)
-# kotlin-stdlib 1.9.20 and flatbuffers-java 23.5.26 from Maven Central
-#   (org.jetbrains.kotlin:kotlin-stdlib:1.9.20,
-#    com.google.flatbuffers:flatbuffers-java:23.5.26)
-Copy-Item dexkit-2.3.0.aar dexkit.zip
-Expand-Archive dexkit.zip -DestinationPath aar_extract
-Remove-Item dexkit.zip
-```
-
-Expected layout: `helper/libs/dexkit-2.3.0.aar`,
-`helper/libs/kotlin-stdlib-1.9.20.jar`,
-`helper/libs/flatbuffers-java-23.5.26.jar`,
-`helper/libs/aar_extract/classes.jar` (+ `aar_extract/jni/...`).
-
-## Build
-
-```powershell
-# 1) frida-gum devkit (once per gumjs update) — WSL:
-#    export ANDROID_NDK_ROOT=/path/to/android-ndk-r29
-./tools/build-frida-gum-devkit.sh /mnt/<path>/fkiab-zygisk/external/gumjs android-arm64
-./tools/build-frida-gum-devkit.sh /mnt/<path>/fkiab-zygisk/external/gumjs android-arm
-#    -> out/frida-gum-built/ and out/frida-gum-built-armv7/
-#    (override with FRIDA_GUM_DEVKIT / FRIDA_GUM_DEVKIT_ARMV7 or -GumDir*)
-
-# 2) compile the JavaScript (once per script change):
-cd scripts; npm ci; node build.js; cd ..     # or: npm run build
-
-# 3) build the module
-powershell -ExecutionPolicy Bypass -File .\build.ps1            # debug
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Release   # release zip
-```
-
-Outputs:
-
-* debug: `out\module\` (staging tree), `out\arm64-v8a.so` / `out\armeabi-v7a.so`
-* release: `out\fkiab-zygisk-<version>.zip` (Magisk/KSU installable)
-
-Both builds run audits and **throw** on violation: identity strings,
-`mediaext`, `gj.log`, and (release only) any `fkiab.log`/log-call residue.
-Release additionally patches known upstream fingerprints and verifies the
-final `.so` with llvm-strings.
-
-Edit `config/project.conf` for paths (`device_base`, `allowlist` file name) —
-values are baked into the `.so` and both installers at build time; rebuild
-after changing it.
-
-## Install (debug flow, tested)
-
-```powershell
-# one device connected:
-powershell -ExecutionPolicy Bypass -File .\install-debug.ps1
-# multiple devices:
-powershell -ExecutionPolicy Bypass -File .\install-debug.ps1 -Device <serial>
-# automatic reboot when done:
-... -Reboot
-```
-
-What it does (in order):
-
-1. Clears `<device_base>` **except** `target_packages.txt` (allowlist) and
-   `scripts/user_script.js` (kept via a keep-file outside the sweep).
-2. Pushes `out\module\` to `<device_base>\data` and runs the baked
-   `install.sh`: copies libs+scripts into the live dir, installs the zygisk
-   module to `/data/adb/modules/fkiab`, removes stale same-name module dirs.
-3. Reboot to activate (Zygisk loads the module at boot).
-
-## Install (release flow, tested)
-
-1. `build.ps1 -Release` → `out\fkiab-zygisk-<v>.zip`
-2. On the device: Magisk app → **Modules → Install from storage** → pick the
-   zip — or from a PC:
-   `adb push out\fkiab-zygisk-<v>.zip /data/local/tmp/` then
-   `adb shell "su -c 'magisk --install-module /data/local/tmp/fkiab-zygisk-<v>.zip'"`.
-3. Reboot. The baked `customize.sh` performs the same clear-except step and
-   stages libs/scripts from the zip (no `data/` staging dir is created).
-
-## Configure
-
-### Runtime allowlist (no rebuild needed)
+On-device layout (`/data/local/fkiab` by default):
 
 ```
-adb shell
-su -c 'vi /data/local/fkiab/target_packages.txt'   # path from config/project.conf
+scripts/
+  bundled/        shipped by the module: global.js (entry), per-package
+                  scripts, disabled.txt
+  user/           yours: <package>.js, the catch-all user_script.js,
+                  disabled.txt
 ```
 
-One package name per line, `#` comments. Only listed packages are activated;
-anything else is skipped (`activation skipped ... not in .../target_packages.txt`).
+Each directory has its own `disabled.txt` (one script name per line, without
+the `.js`, `#` starts a comment) that switches individual scripts off. The
+kill switch is the bundled entry: no `bundled/global.js`, or `global` listed in
+`bundled/disabled.txt`, skips the JS layer entirely -- the module and its
+built-in hooks stay active.
 
-### user_script.js (raw, survives both install flows)
+Scripts carry their metadata in a comment block at the top -- the same format
+the FKIAB Xposed repo uses:
 
-Place your script at `<device_base>/scripts/user_script.js`
-(`/data/local/fkiab/scripts/user_script.js`). It is never overwritten by
-installs (set aside and restored). Minimal example:
+```
+// name: App or game name.
+// url: Google Play Store link.
+// author: Your name.
+// description: A brief description of what the script does.
+// modified-at: 26/10/2026 1:10
+// version: 1
+```
+
+The companion app reads that block to fill a script's sheet (description and
+link button).
+
+Bundled scripts:
+
+- `com.kiloo.subwaysurf` -- Subway Surfers: waits for `libil2cpp.so` and hooks
+  the Unity/il2cpp entry points.
+- `in.krosbits.musicolet` -- Musicolet: hooks the native pro checks.
+
+Minimal user script (raw JS, runs inside the hooked app):
 
 ```js
 Java.perform(function () {
@@ -179,42 +85,126 @@ Java.perform(function () {
 });
 ```
 
-Per-app scripts in `scripts/*.js` are compiled with frida-compile and loaded
-by package name; `scripts/out/global.js` is the always-on entry (a missing
-`global.js` only skips the JS script — the module itself stays active).
+## Companion app (FK-ZG)
 
-## Verify / logs
+Package `com.fkiab.zygisk`, plain Android Views (no Compose), root required.
+Three pages:
 
-Debug builds:
+- **Scope** -- every app with a launcher entry, plus allowlisted-but-uninstalled
+  ones; a chip toggles a package in and out of the allowlist.
+- **Scripts** -- every script file in `bundled` and `user`; toggling edits that
+  directory's `disabled.txt`, editing writes a script into `scripts/user/`.
+- **Log** -- the module's own logcat stream (`su logcat`), live, autoscrolling.
+
+## Install
+
+From the latest [release](https://github.com/staleroot/fkiab-zygisk/releases):
+
+1. Flash `fkiab-zygisk-v<version>.zip` in the Magisk/KernelSU app
+   (Modules -> Install from storage), then reboot.
+2. The module's installer does the rest: it installs the FK-ZG companion app,
+   copies its scripts and libraries to `/data/local/fkiab`, and creates an
+   empty allowlist.
+3. Open FK-ZG: pick target apps on the Scope page, turn scripts on, launch the
+   app.
+4. Disable or remove like any Magisk module (module list + reboot).
+
+Reinstalling the module replaces the bundled scripts and keeps your allowlist
+and everything in `scripts/user/`.
+
+## Building
+
+Built on Windows (PowerShell 5.1) with one WSL2 detour for the frida-gum
+devkit. Device: rooted, Magisk (or KernelSU) with Zygisk, Android 8.0+
+(arm64-v8a and armeabi-v7a builds).
 
 ```powershell
-adb logcat -s Fkiab                      # module log channel
-powershell -File .\check.ps1 -Package com.example.target   # per-app fkiab.log
+git clone git@github.com:staleroot/fkiab-zygisk.git
+cd fkiab-zygisk
+# init only the submodules the build needs (lsplant's test-only
+# lsparself/lsprism are unreachable and not required):
+git submodule update --init -- external/gumjs external/dobby external/lsplant external/xdl
+git -C external/lsplant submodule update --init -- lsplant/src/main/jni/external/dex_builder
+git -C external/lsplant/lsplant/src/main/jni/external/dex_builder submodule update --init -- external/parallel_hashmap
+# gumjs's own build tooling (releng + meson) -- required for the devkit build:
+git -C external/gumjs submodule update --init --recursive
 ```
 
-The per-app log lands at `/data/user/0/<package>/files/fkiab.log` and shows
-syscheck/allowlist decisions, DexKit loader status, hook installs and JS
-output. Release builds are silent by design: no logcat lines, no
-`fkiab.log` file, and no log strings in the binary.
+| Tool | Notes |
+|---|---|
+| Android NDK | `ANDROID_NDK_ROOT` (tested: r29) |
+| Android SDK | `ANDROID_HOME` -- needs **Build-Tools** (d8, apksigner) and **Platforms** (android.jar) |
+| JDK 17+ | `JAVA_HOME` (tested: JDK 24) |
+| CMake + Ninja | on PATH, or unpack into `tools\cmake\` / `tools\ninja\` |
+| Node.js 20+ | for `scripts/` (frida-compile), npm included |
+| adb + rooted device | for the debug flow |
 
-## Rollback / disable
+One-time dependency fetch into `helper/libs/` (git-ignored): DexKit 2.3.0 AAR
+from [luckypray/DexKit releases](https://github.com/luckypray/DexKit/releases)
+(keep the `.aar`, extract it to `helper/libs/aar_extract/`), plus
+`kotlin-stdlib-1.9.20.jar` and `flatbuffers-java-23.5.26.jar` from Maven
+Central.
 
 ```powershell
-# disable (kept across OTA-style reboots until removed):
-adb shell "su -c 'touch /data/adb/modules/fkiab/disable'"   # then reboot
-# remove:
-adb shell "su -c 'rm -rf /data/adb/modules/fkiab'"          # then reboot
+# 1) frida-gum devkit (once per gumjs update) -- in WSL:
+./tools/build-frida-gum-devkit.sh /mnt/<path>/fkiab-zygisk/external/gumjs android-arm64
+./tools/build-frida-gum-devkit.sh /mnt/<path>/fkiab-zygisk/external/gumjs android-arm
+
+# 2) compile the JavaScript (once per script change):
+cd scripts; npm ci; node build.js; cd ..
+
+# 3) build the module:
+powershell -ExecutionPolicy Bypass -File .\build.ps1            # debug
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Release   # release zip
 ```
+
+Debug builds stage the module tree in `out\module\` and you push it with
+`install-debug.ps1` (adb); full logging (logcat + a per-app log file,
+`check.ps1` tails it). Release builds produce
+`out\fkiab-zygisk-v<version>.zip` -- Magisk-installable, logging compiled out.
+Every build runs audits and throws on violation (identity strings, log
+residue, undefined symbols).
+
+The release zip also carries the companion app: `build.ps1 -Release` consumes
+the signed `app-release.apk` you exported into `app\app\release` (Android
+Studio -> Build -> Generate App Bundle/APK; the app itself builds with
+`app\gradlew.bat`) and bundles it as `app/companion.apk`. It refuses unsigned
+or stale exports, and nothing in the build signs -- your key does.
+
+All paths and log identity come from `config/project.conf` (device base dir,
+allowlist and disabled file names, script dir names, logcat tags, companion
+package) and are baked into the `.so` and both installers at build time --
+rebuild after editing it.
+
+## Verify
+
+```powershell
+adb logcat -v tag -s FKIAB-ZYGISK:V FKIAB-JS:V    # module + script console
+powershell -File .\check.ps1 -Package <package>   # per-app debug log (debug builds)
+powershell -File .\check.ps1 -Package <package> -Log   # tags, works for release too
+```
+
+Debug builds log under `FKIAB-ZYGISK` (loader, allowlist decisions, hooks) and
+`FKIAB-JS` (script console output), and write
+`<app data dir>/files/fkiab-zygisk.log`. Release builds log nothing native by
+design; only script console output stays visible.
 
 ## Tested
 
-* Windows build host: debug + release builds, both ABIs, audits green
-* Magisk 30.7 + Zygisk, Android 8.1 (armv7): both install flows end-to-end
-* Clear-except semantics: junk removed, allowlist + `user_script.js`
-  preserved across reinstalls (debug and release)
-* Runtime (debug): allowlist gating (non-listed apps skipped), two-stage
-  DexKit loader on Android 8.1, lsplant hooks, frida-gum/QJS execution,
-  billing service hooks (`InAppBillingService` connect + result codes),
-  `user_script.js` loaded
-* Runtime (release): silent (no logcat/`fkiab.log`), deployed `.so`
-  identity/log-string audit clean, target app stable
+Windows build host, Magisk 30.7 + Zygisk on Android 8.1 (armeabi-v7a) and
+arm64 devices: both install flows end-to-end, allowlist gating, DexKit loader,
+lsplant hooks, QuickJS execution, bundled + user script composition, and the
+clear-except reinstall semantics (allowlist and `scripts/user` survive).
+
+## Telegram Channel
+
+Join the FKIAB Telegram channel to get notified as soon as a new release is
+available: [t.me/fkiab](https://t.me/fkiab)
+
+## Disclaimer
+
+This project is provided for educational and research purposes only. Use it
+responsibly and only on applications and environments you own or have
+permission to test. The authors and contributors are not responsible for any
+misuse, damage, or violations caused by using this project. Please respect
+developers, software licenses, and platform rules.

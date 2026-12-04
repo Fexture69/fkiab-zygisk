@@ -1,0 +1,7 @@
+<resources>
+    <!-- the launcher's label for the app: a space, because that is how its name reads -->
+    <string name="app_name">FKZG</string>
+    <!-- the toolbar's own name: the module's name with its dash, which is what the module is called -->
+    <string name="title_name">FKIAB-ZYGISK</string>
+    <string name="description">Companion app for the FKIAB Zygisk module: it edits the scope of the apps the module runs in and its scripts, and it shows the module log.</string>
+</resources>
