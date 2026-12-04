@@ -3,6 +3,10 @@
 
 # FKIAB Zygisk
 
+Some apps now look for Xposed modules and react differently when they find
+one. This module offers the same billing toolkit through Zygisk alone: one
+`.so` in the app's address space, no framework loaded, nothing to find.
+
 A Zygisk module that runs Frida-style JavaScript inside the apps you pick:
 frida-gum (QuickJS) executes compiled scripts in the target process, DexKit
 finds obfuscated classes and methods at runtime, and lsplant + Dobby hook ART
