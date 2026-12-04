@@ -1,4 +1,5 @@
 // description: waits for libil2cpp.so to be loaded and hooks the Unity/il2cpp entry points of Subway Surfers
-// modified-at: 22/10/2026 19:03
+// url: https://play.google.com/store/apps/details?id=com.kiloo.subwaysurf
+// modified-at: 04/12/2026 17:45
 
 (()=>{var l=Process.attachModuleObserver({onAdded(s){s.name==="libil2cpp.so"&&(console.log("Loaded:",s.name),setImmediate(()=>{l.detach(),n()}))}});function n(){Il2Cpp.perform(()=>{let s=Il2Cpp.domain.assembly("Assembly-CSharp").image,a=s.class("SYBO.Subway.Services.IAPValidateResponse"),t=Il2Cpp.corlib.class("System.Runtime.CompilerServices.TaskAwaiter`1").inflate(a).method("GetResult"),c=s.class("SYBO.Subway.Meta.PurchaseEventData/PurchaseStatus").field("Success").value;t.implementation=function(){try{let e=t.invokeRaw(this);return e&&!e.isNull()&&e.class.name=="PurchaseEventData"&&(e.field("<Status>k__BackingField").value=c),e}catch{return ptr(0)}}})}})();

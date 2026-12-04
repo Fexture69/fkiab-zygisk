@@ -69,9 +69,10 @@ link button).
 
 Bundled scripts:
 
-- `com.kiloo.subwaysurf` -- Subway Surfers: waits for `libil2cpp.so` and hooks
-  the Unity/il2cpp entry points.
-- `in.krosbits.musicolet` -- Musicolet: hooks the native pro checks.
+- `com.kiloo.subwaysurf` -- [Subway Surfers](https://play.google.com/store/apps/details?id=com.kiloo.subwaysurf):
+  waits for `libil2cpp.so` and hooks the Unity/il2cpp entry points.
+- `in.krosbits.musicolet` -- [Musicolet](https://play.google.com/store/apps/details?id=in.krosbits.musicolet):
+  hooks the native pro checks.
 
 Minimal user script (raw JS, runs inside the hooked app):
 

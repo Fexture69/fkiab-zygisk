@@ -149,6 +149,14 @@ chmod 755 "$CFG" "$CFG/scripts" "$CFG/scripts/@SCRIPTS_USER@" "$CFG/libs"
 chmod 644 "$CFG/@ALLOWLIST@" "$CFG/scripts/@SCRIPTS_USER@"/* 2>/dev/null || true
 chmod 644 "$CFG/scripts/@SCRIPTS_BUNDLED@"/* 2>/dev/null || true
 chmod 644 "$CFG/libs"/* 2>/dev/null || true
+
+# SELinux: the runtime allowlist check runs INSIDE the target app (untrusted_app
+# domain), which cannot open files labeled system_data_file -- and /data/local
+# is system_data_file on some ROMs (AOSP labels it shell_data_file). Label the
+# whole live dir shell_data_file, the one user-app-readable label here, so the
+# allowlist read never fails silently (a failed read means "no package listed"
+# and the module unloads itself in every app).
+chcon -R u:object_r:shell_data_file:s0 "$CFG" 2>/dev/null || true
 set_perm_recursive "$MODPATH" 0 0 0755 0644 2>/dev/null || true
 
 ui_print "- live dir $CFG:"

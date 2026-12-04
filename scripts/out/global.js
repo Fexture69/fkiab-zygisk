@@ -1,6 +1,5 @@
 // description: the module's own script: it runs for every allowlisted app, sets up the java bridge and pulls in each app's own script
-// url: https://github.com/staleroot/fkiab-zygisk
-// modified-at: 22/10/2026 19:03
+// modified-at: 04/12/2026 17:45
 
 (() => {
   // node_modules/frida-il2cpp-bridge/dist/index.js

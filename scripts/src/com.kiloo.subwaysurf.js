@@ -1,5 +1,6 @@
 // description: waits for libil2cpp.so to be loaded and hooks the Unity/il2cpp entry points of Subway Surfers
-// modified-at: 22/10/2026 19:03
+// url: https://play.google.com/store/apps/details?id=com.kiloo.subwaysurf
+// modified-at: 04/12/2026 17:45
 const observer = Process.attachModuleObserver({
     onAdded(module) {
         if (module.name === "libil2cpp.so") {
