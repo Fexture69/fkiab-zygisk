@@ -25,6 +25,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.fkiab.zygisk.*
 import com.fkiab.zygisk.R
 import com.fkiab.zygisk.NothingMatchesThatSearch
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
@@ -41,6 +42,9 @@ class ScopeFragment : Fragment() {
     private lateinit var adapter: ScopeAdapter
     private lateinit var list: RecyclerView
     private lateinit var search: TextInputEditText
+
+    // the menu sheet of one row, so leaving the page always takes it away
+    private var sheet: BottomSheetDialog? = null
 
     private var query: String = ""
     private var filter: Int? = null
@@ -59,6 +63,7 @@ class ScopeFragment : Fragment() {
 
         adapter = ScopeAdapter(requireContext())
         adapter.onScopeChanged = { item, enabled -> viewModel.setInScope(item, enabled) }
+        adapter.onRowClicked = { item -> showRowMenu(item) }
 
         list.layoutManager = LinearLayoutManager(requireContext())
         list.adapter = adapter
@@ -151,6 +156,49 @@ class ScopeFragment : Fragment() {
             ?.hideSoftInputFromWindow(search.windowToken, 0)
         search.clearFocus()
     }
+
+    override fun onDestroyView() {
+        sheet?.dismiss()
+        sheet = null
+        super.onDestroyView()
+    }
+
+    /** The sheet a row answers a tap with: what to do with the app itself, beside the switch
+     * that only moves it in or out of the module's scope. It wears the app's own sheet shape —
+     * the one the script details page wears — the standard bottom sheet of actions: its header
+     * names and shows the app, and its two rows say which app they act on. */
+    private fun showRowMenu(item: ScopeRow) {
+        val context = requireContext()
+        val view = layoutInflater.inflate(R.layout.sheet_app_actions, null)
+
+        view.findViewById<ImageView>(R.id.actionIcon).setImageDrawable(
+            appIcon(context, item.packageName) ?: context.getDrawable(R.drawable.ic_scope)
+        )
+        view.findViewById<TextView>(R.id.actionLabel).text = item.label
+        view.findViewById<TextView>(R.id.actionPackage).text = item.packageName
+
+        val sheetDialog = BottomSheetDialog(context)
+        sheetDialog.setContentView(view)
+        // a two-row sheet is as short as it gets: one swipe down dismisses it
+        sheetDialog.behavior.skipCollapsed = true
+        sheet = sheetDialog
+
+        val forceStop = view.findViewById<TextView>(R.id.forceStopRow)
+        forceStop.text = ForceStop()
+        forceStop.setOnClickListener {
+            viewModel.forceStopApp(item)
+            sheetDialog.dismiss()
+        }
+
+        val launch = view.findViewById<TextView>(R.id.launchRow)
+        launch.text = LaunchTheApp()
+        launch.setOnClickListener {
+            viewModel.launchApp(item)
+            sheetDialog.dismiss()
+        }
+
+        sheetDialog.show()
+    }
 }
 
 private class ScopeAdapter(
@@ -158,6 +206,9 @@ private class ScopeAdapter(
 ) : ListAdapter<ScopeRow, ScopeAdapter.Holder>(DIFF) {
 
     var onScopeChanged: ((ScopeRow, Boolean) -> Unit)? = null
+
+    /** A tap on the row itself — the menu of what to do with the app. */
+    var onRowClicked: ((ScopeRow) -> Unit)? = null
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
         val icon: ImageView = view.findViewById(R.id.scopeIcon)
@@ -195,6 +246,10 @@ private class ScopeAdapter(
 
         holder.switch.tag = item
         holder.switch.isEnabled = true
+
+        // the row answers a tap with its menu; the switch takes its own touches, so only
+        // the icon and the names of the row reach this
+        holder.itemView.setOnClickListener { onRowClicked?.invoke(item) }
 
         holder.isBinding = true
         try {

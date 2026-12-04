@@ -15,7 +15,8 @@ import com.fkiab.zygisk.bundled
 import com.fkiab.zygisk.user
 import com.fkiab.zygisk.newline
 import com.fkiab.zygisk.mkdirP
-import com.fkiab.zygisk.pkillFLogcatVTagLogcatVTagSFkiabZygiskVFkiabJsV
+import com.fkiab.zygisk.pkillFLogcatVTagSFkiabZygiskVFkiabJsVLogcatBAllCLogcatVTagSFec793a
+import com.fkiab.zygisk.amForceStop
 import com.fkiab.zygisk.s6666cd
 import com.fkiab.zygisk.sbc43aa
 import com.fkiab.zygisk.space
@@ -99,9 +100,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * file, and each poll reads only what came after the last read's end. The stream belongs to
      * the app and not to the log page — entering or leaving that page never stops it — so the
      * page shows the whole log it holds the moment it is opened, and no line written while the
-     * page was away is missed. The stream's first act is a pkill of its own command line: an
-     * earlier app run whose shell Android reaped leaves its detached logcat running behind this
-     * one, and two streams appending to one file would hand every line out twice over.
+     * page was away is missed. The stream's first act is one command that kills, clears and
+     * starts: the pkill of its own command line, because an earlier app run whose shell Android
+     * reaped leaves its detached logcat running behind this one and two streams appending to one
+     * file would hand every line out twice over; then a `logcat -b all -c`, so the fresh stream
+     * reads only the log of its own moment and no old buffer is ever handed to the page as if it
+     * were new; and only then the logcat itself.
      */
     fun startLogcatStreaming() {
         if (logcatJob != null) {
@@ -117,7 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             run(mkdirP() + file.substringBeforeLast(s6666cd()))
 
             // the stream lives in the shared shell, so a missing answer means there was no su
-            if (runBackground(pkillFLogcatVTagLogcatVTagSFkiabZygiskVFkiabJsV(), file) == null) {
+            if (runBackground(pkillFLogcatVTagSFkiabZygiskVFkiabJsVLogcatBAllCLogcatVTagSFec793a(), file) == null) {
                 addLog(ReadingTheModuleLogNeedsRootTheAppRunsSuLogcatAndNoSuWasFoun944dea())
                 return@launch
             }
@@ -176,6 +180,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stopLogcatStreaming()
         clearLogs()
         startLogcatStreaming()
+    }
+
+    /** Force-stops one app of the Scope page through the root shell, the way the launcher's
+     * own app-info page does it: the app dies completely and its next start begins afresh. */
+    fun forceStopApp(item: ScopeRow) {
+        viewModelScope.launch(Dispatchers.IO) {
+            run(amForceStop() + item.packageName)
+        }
+    }
+
+    /** Brings one app of the Scope page up the way its launcher icon would. An app the
+     * launcher has no screen for answers the tap with nothing. */
+    fun launchApp(item: ScopeRow) {
+        val intent = getApplication<Application>().packageManager
+            .getLaunchIntentForPackage(item.packageName) ?: return
+        try {
+            getApplication<Application>().startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            // the app answers to no intent right now: killed and gone from the recents, say
+        }
     }
 
     private val _state = MutableStateFlow(UiState())

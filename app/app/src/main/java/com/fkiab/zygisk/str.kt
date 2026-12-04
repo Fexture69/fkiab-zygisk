@@ -1829,14 +1829,7 @@ fun package_(): String {
     }
     return sb.toString()
 }
-fun logcatBAllCLogcatVTagSFkiabZygiskVFkiabJsV(): String {
-    val sb = StringBuilder()
-    val arr = intArrayOf(55, 52, 60, 56, 58, 47, 123, 118, 57, 123, 58, 55, 55, 123, 118, 56, 123, 125, 125, 123, 55, 52, 60, 56, 58, 47, 123, 118, 45, 123, 47, 58, 60, 123, 118, 40, 123, 29, 16, 18, 26, 25, 118, 1, 2, 28, 18, 8, 16, 97, 13, 123, 29, 16, 18, 26, 25, 118, 17, 8, 97, 13)
-    for (num in arr) {
-        sb.append((num.xor(91)).toChar())
-    }
-    return sb.toString()
-}
+
 fun newline(): String {
     val sb = StringBuilder()
     val arr = intArrayOf(82)
@@ -2641,11 +2634,11 @@ fun EditingTheModuleScopeOrScriptsNeedsRootTheAppRunsSuAndNoSuWaf6ea16(): String
     return sb.toString()
 }
 
-fun pkillFLogcatVTagLogcatVTagSFkiabZygiskVFkiabJsV(): String {
+fun pkillFLogcatVTagSFkiabZygiskVFkiabJsVLogcatBAllCLogcatVTagSFec793a(): String {
     val sb = StringBuilder()
-    val arr = intArrayOf(115, 104, 106, 111, 111, 35, 46, 101, 35, 36, 111, 108, 100, 96, 98, 119, 35, 46, 117, 35, 119, 98, 100, 36, 35, 56, 35, 111, 108, 100, 96, 98, 119, 35, 46, 117, 35, 119, 98, 100, 35, 46, 112, 35, 69, 72, 74, 66, 65, 46, 89, 90, 68, 74, 80, 72, 57, 85, 35, 69, 72, 74, 66, 65, 46, 73, 80, 57, 85)
+    val arr = intArrayOf(252, 231, 229, 224, 224, 172, 161, 234, 172, 171, 224, 227, 235, 239, 237, 248, 172, 161, 250, 172, 248, 237, 235, 172, 161, 255, 172, 202, 199, 197, 205, 206, 161, 214, 213, 203, 197, 223, 199, 182, 218, 172, 202, 199, 197, 205, 206, 161, 198, 223, 182, 218, 171, 183, 172, 224, 227, 235, 239, 237, 248, 172, 161, 238, 172, 237, 224, 224, 172, 161, 239, 183, 172, 224, 227, 235, 239, 237, 248, 172, 161, 250, 172, 248, 237, 235, 172, 161, 255, 172, 202, 199, 197, 205, 206, 161, 214, 213, 203, 197, 223, 199, 182, 218, 172, 202, 199, 197, 205, 206, 161, 198, 223, 182, 218)
     for (num in arr) {
-        sb.append((num.xor(3)).toChar())
+        sb.append((num.xor(140)).toChar())
     }
     return sb.toString()
 }
@@ -2655,6 +2648,33 @@ fun tailC(): String {
     val arr = intArrayOf(224, 245, 253, 248, 180, 185, 247, 180, 191)
     for (num in arr) {
         sb.append((num.xor(148)).toChar())
+    }
+    return sb.toString()
+}
+
+fun amForceStop(): String {
+    val sb = StringBuilder()
+    val arr = intArrayOf(12, 0, 77, 11, 2, 31, 14, 8, 64, 30, 25, 2, 29, 77)
+    for (num in arr) {
+        sb.append((num.xor(109)).toChar())
+    }
+    return sb.toString()
+}
+
+fun ForceStop(): String {
+    val sb = StringBuilder()
+    val arr = intArrayOf(90, 115, 110, 127, 121, 60, 79, 104, 115, 108)
+    for (num in arr) {
+        sb.append((num.xor(28)).toChar())
+    }
+    return sb.toString()
+}
+
+fun LaunchTheApp(): String {
+    val sb = StringBuilder()
+    val arr = intArrayOf(198, 235, 255, 228, 233, 226, 170, 254, 226, 239, 170, 203, 250, 250)
+    for (num in arr) {
+        sb.append((num.xor(138)).toChar())
     }
     return sb.toString()
 }
