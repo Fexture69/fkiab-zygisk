@@ -405,7 +405,20 @@ internal fun parseBackgroundPid(output: String, pidPrefix: String): Int? {
     }
 }
 
-fun readFile(path: String): SuRun? = run(cat() + shellQuote(path) + _2DevNull())
+/**
+ * Reads a file of the module's own tree as root. The path is quoted, so there is no injection
+ * here, but an unguarded `cat` would still hand back any file on the device — the same tree rule
+ * the write and delete helpers use applies to reads. Callers name files inside the tree, so a
+ * path that walked out of it is a bug, and answering null (the "could not read" shape the callers
+ * already handle) is the safe answer rather than refusing the whole read path at runtime.
+ */
+fun readFile(path: String): SuRun? {
+    if (!isWritableModulePath(path)) {
+        Log.w("FKIAB-APP", "refusing to read outside the module tree: $path")
+        return null
+    }
+    return run(cat() + shellQuote(path) + _2DevNull())
+}
 
 /**
  * Every script file on the device, from one `stat` over both script directories: it answers with

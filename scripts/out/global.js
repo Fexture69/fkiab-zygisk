@@ -104,8 +104,14 @@
     N.freeStr(p);
     return s;
   }
+  var g_reportNativeNull = false;
   function jstr(s) {
-    return JSON.parse(takeStr(s) || "null");
+    const text = takeStr(s);
+    if (text === null) {
+      if (g_reportNativeNull) console.log("bridge: native returned a null string");
+      return null;
+    }
+    return JSON.parse(text);
   }
   var PRIM = {
     int: "I",
@@ -182,6 +188,10 @@
     if (sig in PRIM) return null;
     return sig;
   }
+  var ARRAY_INDEX = /^(0|[1-9]\d*)$/;
+  function isArrayWrapper(t) {
+    return !!(t._cls && t._cls.endsWith("[]"));
+  }
   var NULL_HANDLE = ptr(0);
   var JObj = class _JObj {
     constructor(handle, className) {
@@ -202,7 +212,7 @@
             const v = target[prop];
             return typeof v === "function" ? v.bind(target) : v;
           }
-          if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
+          if (ARRAY_INDEX.test(prop) && isArrayWrapper(target)) {
             const raw = jstr(N.arrayGetJson(target.$getHandle(), parseInt(prop, 10)));
             return unwrapResult(raw, target._cls.slice(0, -2));
           }
@@ -238,12 +248,8 @@
         has(target, prop) {
           if (typeof prop !== "string") return prop in target;
           if (prop in target) return true;
-          if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
-            try {
-              return parseInt(prop, 10) < target.length;
-            } catch (e) {
-              return false;
-            }
+          if (ARRAY_INDEX.test(prop) && isArrayWrapper(target)) {
+            return parseInt(prop, 10) < target.length;
           }
           if (!target._cls) return false;
           try {
@@ -253,7 +259,7 @@
           }
         },
         set(target, prop, value) {
-          if (typeof prop === "string" && /^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
+          if (typeof prop === "string" && ARRAY_INDEX.test(prop) && isArrayWrapper(target)) {
             const json = value instanceof _JObj ? JSON.stringify({ $h: value._h.toString() }) : JSON.stringify(value === void 0 ? null : value);
             const ok = N.arraySetJson(
               target.$getHandle(),
@@ -334,15 +340,7 @@
           };
           fn.overload = function() {
             const ov = mg.overload.apply(mg, arguments);
-            return {
-              sig: ov._sig,
-              call: function() {
-                return ov.callNonVirtual.apply(
-                  ov,
-                  [self].concat(Array.prototype.slice.call(arguments))
-                );
-              }
-            };
+            return overloadFacade(ov, self, "callNonVirtual");
           };
           return fn;
         }
@@ -355,6 +353,26 @@
       return this._cls ? this._cls + "@" + this._h : "obj@" + this._h;
     }
   };
+  function overloadFacade(ov, inst, callMethod) {
+    return {
+      sig: ov._sig,
+      call: function() {
+        return ov[callMethod].apply(ov, [inst].concat(Array.prototype.slice.call(arguments)));
+      },
+      callOriginal: function() {
+        return ov.callOriginal.apply(ov, arguments);
+      },
+      unhook: function() {
+        return ov.unhook();
+      },
+      get implementation() {
+        return ov.implementation;
+      },
+      set implementation(f) {
+        ov.implementation = f;
+      }
+    };
+  }
   function makeInstMethod(jobj, name) {
     const clsName = jobj._cls;
     const mg = getMethodGroup(findClassHandle(clsName), clsName, name, false);
@@ -363,26 +381,7 @@
       return mg.call.apply(mg, [jobj].concat(args));
     };
     fn.overload = function() {
-      const ov = mg.overload.apply(mg, arguments);
-      const inst = jobj;
-      return {
-        sig: ov._sig,
-        call: function() {
-          return ov.call.apply(ov, [inst].concat(Array.prototype.slice.call(arguments)));
-        },
-        callOriginal: function() {
-          return ov.callOriginal.apply(ov, arguments);
-        },
-        unhook: function() {
-          return ov.unhook();
-        },
-        get implementation() {
-          return ov.implementation;
-        },
-        set implementation(f) {
-          ov.implementation = f;
-        }
-      };
+      return overloadFacade(mg.overload.apply(mg, arguments), jobj, "call");
     };
     fn.unhook = function() {
       return mg.unhook();

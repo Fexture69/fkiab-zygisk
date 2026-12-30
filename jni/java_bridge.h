@@ -103,7 +103,13 @@ jstring JB_str(const char *utf8);
 char   *JB_toCString(jstring s);  // malloc'd; caller frees
 
 // ---- Shutdown ----
-// Frees all tracked global refs. Call on process exit if desired.
+// Frees every tracked global ref and the resolved-class cache.
+//
+// Contract: only call this when JS/hook callbacks can no longer run. Hooks
+// left installed keep their lsplant trampolines pointing at HookEntry objects
+// this drops, so doing it while a script is live would leave each hooked
+// method one call away from a use-after-free. Today nothing calls it (the
+// process exits first); it exists for a future explicit teardown.
 void JB_shutdown(void);
 
 #endif  // GUMJS_JAVA_BRIDGE_H

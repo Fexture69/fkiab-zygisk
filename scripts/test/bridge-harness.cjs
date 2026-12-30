@@ -525,7 +525,12 @@ function createBridgeEnv() {
                 message: name + sig + ' not found on ' + superName, $h: null } }));
         }
         try {
-            const ret = fn.apply(obj, args);
+            // JNI CallNonvirtual*MethodA still enters the method through ART, so
+            // a hook installed on that class's method DOES run. Route the call
+            // through the hook-aware invocation path, exactly as a virtual call
+            // to the same class would be. A plain fn.apply() would hide the hook
+            // and make an installed $super hook look dead.
+            const ret = invokeJavaMethod(superName, name, sig, objPtr, args);
             return allocUtf8(JSON.stringify(okEnv(ret)));
         } catch (e) {
             return allocUtf8(JSON.stringify(errEnv(e)));

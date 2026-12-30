@@ -131,7 +131,21 @@ static void mark_install_done(const std::shared_ptr<HookEntry> &entry,
 static std::vector<jobject> g_global_refs;
 
 // ---- Class cache ----
+//
+// Every resolved class keeps a JNI global ref for the life of the process.
+// Deliberately NOT evicted: findClassHandle() in bridge.js caches the jclass
+// pointer it was given and reuses it (class-level accessors, hook installs,
+// method resolution all take it as a borrowed handle). Freeing an entry here
+// would leave those callers holding a dangling ref, i.e. a use-after-free that
+// only shows up later. The bound that matters in practice is the set of class
+// names a script actually names, which is small; a script that walks generated
+// names pays memory, not a crash, and that is the safer failure.
 static std::unordered_map<std::string, jclass> g_class_cache;
+
+// java.lang.Class global, held so the cached forName ID stays valid. Resolved
+// on the first miss; see resolve_class_uncached.
+static jclass g_java_lang_Class = nullptr;
+static jmethodID g_class_forName = nullptr;
 
 // ---- Helper runtime state ----
 static bool g_helper_ready = false;
@@ -253,23 +267,31 @@ static jclass resolve_class_uncached(JNIEnv *env, const char *dotName) {
     }
     if (!primary) return nullptr;
 
-    // Prefer the helper loader: its parent chain includes the app loader, so
-    // everything the app loader sees still resolves (same classes, delegation
-    // finds them), plus dexkit/query/result classes the app loader cannot.
-    jclass classCls = env->FindClass("java/lang/Class");
-    if (!classCls) {
-        env->ExceptionClear();
-        return nullptr;
-    }
-    jmethodID forName = env->GetStaticMethodID(classCls, "forName",
-        "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
-    if (!forName) {
-        env->ExceptionClear();
-        env->DeleteLocalRef(classCls);
-        return nullptr;
+    // java.lang.Class and forName are stable for the process, so they are
+    // resolved once instead of on every cache miss.
+    if (!g_class_forName) {
+        jclass c = env->FindClass("java/lang/Class");
+        if (!c) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        g_class_forName = env->GetStaticMethodID(c, "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+        if (!g_class_forName) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(c);
+            return nullptr;
+        }
+        // Hold a global so the cached jmethodID stays valid for the process.
+        g_java_lang_Class = (jclass)env->NewGlobalRef(c);
+        env->DeleteLocalRef(c);
+        if (!g_java_lang_Class) {
+            g_class_forName = nullptr;
+            return nullptr;
+        }
     }
     jstring jname = env->NewStringUTF(dotName);
-    jclass result = (jclass)env->CallStaticObjectMethod(classCls, forName,
+    jclass result = (jclass)env->CallStaticObjectMethod(g_java_lang_Class, g_class_forName,
         jname, JNI_FALSE, primary);
     if (env->ExceptionCheck() || !result) {
         env->ExceptionClear();
@@ -279,7 +301,7 @@ static jclass resolve_class_uncached(JNIEnv *env, const char *dotName) {
         // directly with the app loader once discovery/JB_init has set it.
         if (fallback && primary != fallback) {
             vlog("JB_findClass: retry %s via app loader\n", dotName);
-            result = (jclass)env->CallStaticObjectMethod(classCls, forName,
+            result = (jclass)env->CallStaticObjectMethod(g_java_lang_Class, g_class_forName,
                 jname, JNI_FALSE, fallback);
             if (env->ExceptionCheck() || !result) {
                 env->ExceptionClear();
@@ -288,7 +310,6 @@ static jclass resolve_class_uncached(JNIEnv *env, const char *dotName) {
         }
     }
     env->DeleteLocalRef(jname);
-    env->DeleteLocalRef(classCls);
     if (!result) return nullptr;
 
     jclass global = (jclass)env->NewGlobalRef(result);
@@ -507,10 +528,23 @@ static jobject Hooker_onCall(JNIEnv *env, jclass, jint hookId, jobjectArray args
     // ORIG immediately) means Hooker.callback always sees a non-null backup.
     // Never wait on ourselves: a self-call from inside installation would
     // deadlock, and running the original is the correct answer there anyway.
+    //
+    // Bounded: if the installer dies or an exit path forgets to release the
+    // latch, an indefinite wait would hang the app inside its own method.
+    // Falling through to ORIG after 5s costs one unhooked call, not the app.
     if (!entry->ready.load(std::memory_order_acquire) &&
         entry->installer != std::this_thread::get_id()) {
         std::unique_lock<std::mutex> lock(entry->ready_mutex);
-        entry->ready_cv.wait(lock, [&] { return entry->ready.load(std::memory_order_acquire); });
+        if (!entry->ready_cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return entry->ready.load(std::memory_order_acquire);
+            })) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                flog("Hooker_onCall[%d]: install latch never released; running "
+                     "the original\n", hookId);
+                LOGW("Hooker_onCall: install latch stuck for a hook id");
+            }
+        }
     }
 
     entry->call_count.fetch_add(1, std::memory_order_relaxed);
@@ -2502,7 +2536,10 @@ void JB_shutdown(void) {
         JNIEnv *env = get_env();
         if (env) {
             for (auto &[name, cls] : g_class_cache) env->DeleteGlobalRef(cls);
+            if (g_java_lang_Class) env->DeleteGlobalRef(g_java_lang_Class);
         }
+        g_java_lang_Class = nullptr;
+        g_class_forName = nullptr;
         g_class_cache.clear();
         g_class_inflight.clear();
     }

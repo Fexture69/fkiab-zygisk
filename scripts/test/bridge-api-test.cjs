@@ -561,4 +561,47 @@ env.registerClass('com.example.C', {
     console.log('PASS [12/12] exceptions do not leak; hook throws log and fall through');
 }
 
+// ---- 13. $super facade installs for real (not just stores) --------------
+{
+    // Regression: the $super facade used to return a plain object, so
+    // `.implementation = fn` stored the function and installed nothing.
+    const C = Java.use('com.example.C');
+    const inst = Java.J(env.allocObject('com.example.C', {}), 'com.example.C');
+    const before = env.hooks.size;
+
+    const ov = inst.$super.who.overload();
+    assert.strictEqual(typeof ov.unhook, 'function',
+        '$super overload must expose unhook');
+    let seen = 0;
+    ov.implementation = function () { seen++; return ov.callOriginal(); };
+
+    assert.strictEqual(env.hooks.size, before + 1,
+        'assigning $super.overload().implementation must install a hook');
+
+    // The hook sits on the superclass's method, so a virtual call to the
+    // subclass is unaffected; what proves it is live is that the super call
+    // still reaches B and the implementation ran.
+    assert.strictEqual(inst.$super.who(), 'B');
+    assert.strictEqual(seen, 1, 'the $super hook implementation must run');
+
+    assert.strictEqual(ov.unhook(), true);
+    assert.strictEqual(env.hooks.size, before);
+    console.log('PASS [13/14] $super.overload().implementation installs and unhooks');
+}
+
+// ---- 14. array indices are canonical ------------------------------------
+{
+    // Regression: /^\d+$/ accepted "01", so arr["01"] silently read arr[1].
+    const arr = Java.array('java.lang.String', ['a', 'b', 'c']);
+    assert.strictEqual(arr[1], 'b');
+    assert.strictEqual(arr['1'], 'b', 'a canonical numeric string is an index');
+    assert.strictEqual(arr['01'], undefined, '"01" is not index 1');
+    assert.strictEqual(arr['1.0'], undefined, '"1.0" is not an index');
+    assert.strictEqual(arr['00'], undefined, '"00" is not index 0');
+    assert.ok(!('01' in arr), '"01" is not an index for `in`');
+    assert.ok(0 in arr && '0' in arr);
+
+    console.log('PASS [14/14] array indices accept 0 and canonical digits only');
+}
+
 console.log('ALL BRIDGE API TESTS PASSED');

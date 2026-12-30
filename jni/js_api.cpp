@@ -841,7 +841,7 @@ JB_EXPORT jobject jb_newArrayJson(const char *componentDotName,
                             env->SetIntArrayRegion((jintArray)local, (jsize)i, 1, &v); break; }
                 case 'Z': { jboolean v = json_node_get_boolean(el) ? JNI_TRUE : JNI_FALSE;
                             env->SetBooleanArrayRegion((jbooleanArray)local, (jsize)i, 1, &v); break; }
-                case 'J': { jlong v = (jlong)json_node_get_double(el);
+                case 'J': { jlong v = (jlong)json_node_get_int(el);
                             env->SetLongArrayRegion((jlongArray)local, (jsize)i, 1, &v); break; }
                 case 'F': { jfloat v = (jfloat)json_node_get_double(el);
                             env->SetFloatArrayRegion((jfloatArray)local, (jsize)i, 1, &v); break; }
@@ -1388,6 +1388,13 @@ JB_EXPORT bool jb_setFieldJson(jobject obj, const char *name, const char *sig,
         if (v && created) JB_deleteGlobal(v);
     }
     g_object_unref(p);
+    if (env->ExceptionCheck()) {
+        // A wrong-type object (or a final field) raises here; the JS field
+        // setter turns false into a thrown Error, so report it honestly.
+        env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return false;
+    }
     env->DeleteLocalRef(cls);
     return true;
 }
@@ -1445,6 +1452,10 @@ JB_EXPORT bool jb_setStaticFieldJson(jclass cls, const char *name, const char *s
         if (v && created) JB_deleteGlobal(v);
     }
     g_object_unref(p);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
     return true;
 }
 
@@ -1577,7 +1588,7 @@ bool set_array_element(JNIEnv *env, jobject arr, jint idx, char t,
                     env->SetShortArrayRegion((jshortArray)arr, idx, 1, &v); return true; }
         case 'C': { jchar v = (jchar)json_node_get_double(root);
                     env->SetCharArrayRegion((jcharArray)arr, idx, 1, &v); return true; }
-        case 'J': { jlong v = (jlong)json_node_get_double(root);
+        case 'J': { jlong v = (jlong)json_node_get_int(root);
                     env->SetLongArrayRegion((jlongArray)arr, idx, 1, &v); return true; }
         case 'F': { jfloat v = (jfloat)json_node_get_double(root);
                     env->SetFloatArrayRegion((jfloatArray)arr, idx, 1, &v); return true; }
@@ -1655,7 +1666,13 @@ JB_EXPORT jint jb_arraySetJson(jobject arr, jint idx, const char *json) {
         if (created) JB_deleteGlobal(created);
     }
     g_object_unref(p);
-    if (env->ExceptionCheck()) { env->ExceptionClear(); return 0; }
+    if (env->ExceptionCheck()) {
+        // SetObjectArrayElement raises ArrayStoreException on a wrong component
+        // type; reporting success here would hide a write that never happened.
+        flog("arraySet: exception storing element %d\n", (int)idx);
+        env->ExceptionClear();
+        return 0;
+    }
     return 1;
 }
 

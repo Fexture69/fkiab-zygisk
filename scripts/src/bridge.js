@@ -103,7 +103,19 @@ function takeStr(p) {
     N.freeStr(p);
     return s;
 }
-function jstr(s) { return JSON.parse(takeStr(s) || 'null'); }
+// Parse a native string result. A null pointer means the native side could not
+// answer (not "Java returned null" -- that arrives as the JSON token `null`),
+// so it is worth saying so when the bridge is being debugged rather than
+// silently degrading to null and looking like a legitimate result.
+let g_reportNativeNull = false;
+function jstr(s) {
+    const text = takeStr(s);
+    if (text === null) {
+        if (g_reportNativeNull) console.log('bridge: native returned a null string');
+        return null;
+    }
+    return JSON.parse(text);
+}
 
 // ---- JNI signature helpers ----
 const PRIM = {
@@ -182,6 +194,10 @@ function objectClassOf(sig) {
     return sig;
 }
 
+// A Java array index as text: digits only, no leading zero (so "01" is not
+// silently index 1). Only reached when the wrapper is tagged as an array.
+const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
+function isArrayWrapper(t) { return !!(t._cls && t._cls.endsWith('[]')); }
 // ---- JObj wrapper ----
 const NULL_HANDLE = ptr(0);
 
@@ -210,7 +226,7 @@ class JObj {
                 // Numeric index on a Java array: arr[0], arr[1], ...
                 // Non-array wrappers fall through to member resolution below,
                 // so `obj.length` on a normal object is unaffected.
-                if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith('[]')) {
+                if (ARRAY_INDEX.test(prop) && isArrayWrapper(target)) {
                     const raw = jstr(N.arrayGetJson(target.$getHandle(), parseInt(prop, 10)));
                     return unwrapResult(raw, target._cls.slice(0, -2));
                 }
@@ -235,8 +251,10 @@ class JObj {
             has(target, prop) {
                 if (typeof prop !== 'string') return prop in target;
                 if (prop in target) return true;
-                if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith('[]')) {
-                    try { return parseInt(prop, 10) < target.length; } catch (e) { return false; }
+                if (ARRAY_INDEX.test(prop) && isArrayWrapper(target)) {
+                    // length is only a valid getter for an array wrapper (checked above),
+                    // so a throw here would be a real fault, not a normal miss.
+                    return parseInt(prop, 10) < target.length;
                 }
                 if (!target._cls) return false;
                 try { return resolveMember(target._cls, prop) !== null; } catch (e) { return false; }
@@ -244,8 +262,8 @@ class JObj {
             set(target, prop, value) {
                 // arr[0] = x on a Java array; everything else behaves as before
                 // (a plain property shadow, never a Java field write).
-                if (typeof prop === 'string' && /^\d+$/.test(prop) &&
-                    target._cls && target._cls.endsWith('[]')) {
+                if (typeof prop === 'string' && ARRAY_INDEX.test(prop) &&
+                    isArrayWrapper(target)) {
                     // Native infers the component type from the array itself,
                     // so pass a plain JSON value rather than a typed wire form.
                     const json = (value instanceof JObj)
@@ -318,15 +336,13 @@ class JObj {
                 const fn = function () {
                     return mg.callNonVirtual.apply(mg, [self].concat(Array.prototype.slice.call(arguments)));
                 };
+                // Same facade shape as makeInstMethod: `implementation` and
+                // `unhook` must forward to the Overload, or assigning
+                // `.implementation` would silently store a function and install
+                // nothing.
                 fn.overload = function () {
                     const ov = mg.overload.apply(mg, arguments);
-                    return {
-                        sig: ov._sig,
-                        call: function () {
-                            return ov.callNonVirtual.apply(ov,
-                                [self].concat(Array.prototype.slice.call(arguments)));
-                        },
-                    };
+                    return overloadFacade(ov, self, 'callNonVirtual');
                 };
                 return fn;
             },
@@ -334,6 +350,24 @@ class JObj {
     }
     toJSON() { return { $h: this._h.toString() }; }
     toString() { return this._cls ? (this._cls + '@' + this._h) : ('obj@' + this._h); }
+}
+
+// The object `.overload(...)` hands back. Both the instance dispatcher and
+// `$super` need it, so it lives in one place: `callMethod` names the Overload
+// method that performs the call ('call' or 'callNonVirtual').
+function overloadFacade(ov, inst, callMethod) {
+    return {
+        sig: ov._sig,
+        call: function () {
+            return ov[callMethod].apply(ov, [inst].concat(Array.prototype.slice.call(arguments)));
+        },
+        callOriginal: function () {
+            return ov.callOriginal.apply(ov, arguments);
+        },
+        unhook: function () { return ov.unhook(); },
+        get implementation() { return ov.implementation; },
+        set implementation(f) { ov.implementation = f; },
+    };
 }
 
 // Callable method group bound to a JObj instance: `jobj.method(args)` and
@@ -347,20 +381,7 @@ function makeInstMethod(jobj, name) {
         return mg.call.apply(mg, [jobj].concat(args));
     };
     fn.overload = function () {
-        const ov = mg.overload.apply(mg, arguments);
-        const inst = jobj;
-        return {
-            sig: ov._sig,
-            call: function () {
-                return ov.call.apply(ov, [inst].concat(Array.prototype.slice.call(arguments)));
-            },
-            callOriginal: function () {
-                return ov.callOriginal.apply(ov, arguments);
-            },
-            unhook: function () { return ov.unhook(); },
-            get implementation() { return ov.implementation; },
-            set implementation(f) { ov.implementation = f; },
-        };
+        return overloadFacade(mg.overload.apply(mg, arguments), jobj, 'call');
     };
     fn.unhook = function () { return mg.unhook(); };
     return fn;
