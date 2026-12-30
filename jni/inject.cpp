@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -16,14 +17,17 @@
 #include <cstring>
 #include <fstream>
 #include <link.h>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "child_gating.h"
 #include "config.h"
 #include "gum_runner.h"
 #include "java_bridge.h"
+#include "js_stack_config.h"
 #include "log.h"
 #include "project_paths.h"
 #include "remapper.h"
@@ -525,6 +529,20 @@ static void inject_libs(target_config cfg, pid_t pid) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 }
 
+struct InjectWorkerArgs {
+    target_config cfg;
+    pid_t pid;
+};
+
+static void *inject_worker_entry(void *arg) {
+    auto *args = static_cast<InjectWorkerArgs *>(arg);
+    target_config cfg = std::move(args->cfg);
+    pid_t pid = args->pid;
+    delete args;
+    inject_libs(std::move(cfg), pid);
+    return nullptr;
+}
+
 bool gum_should_activate(std::string const &app_name) {
     // Runtime allowlist -- ONLY packages listed in the allowlist file are
     // activated (opt-in). One package per line, '#' starts a comment.
@@ -579,8 +597,29 @@ bool check_and_inject(std::string const &app_name) {
         LOGI("module self-remap: off (remap_module=false)");
     }
 
-    std::thread inject_thread(inject_libs, target_config, pid);
-    inject_thread.detach();
+    auto *worker_args = new (std::nothrow) InjectWorkerArgs{std::move(target_config), pid};
+    if (worker_args == nullptr) {
+        LOGE("Failed to allocate inject worker args");
+        return false;
+    }
+
+    pthread_attr_t attr;
+    bool attr_ok = (pthread_attr_init(&attr) == 0);
+    if (attr_ok) {
+        pthread_attr_setstacksize(&attr, fkiab::kNativeWorkerStackSize);
+    }
+    pthread_t inject_thread;
+    int rc = pthread_create(&inject_thread, attr_ok ? &attr : nullptr,
+                            inject_worker_entry, worker_args);
+    if (attr_ok) {
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        LOGE("Failed to create inject worker thread: errno=%d", rc);
+        delete worker_args;
+        return false;
+    }
+    pthread_detach(inject_thread);
 
     return true;
 }

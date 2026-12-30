@@ -27,6 +27,9 @@ struct target_config {
     // DEFAULT FALSE: some integrity checkers crash the process ~20s after a
     // self-remap -- opt in per target via config.json where it is safe.
     bool remap_module;
+    // Enable/disable Java billing helper (IabModule) for this target.
+    // DEFAULT TRUE for backwards compatibility.
+    bool billing_enabled = true;
     std::vector<std::string> injected_libraries;
     child_gating_config child_gating;
 };

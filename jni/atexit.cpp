@@ -26,6 +26,7 @@
  * SUCH DAMAGE.
  */
 
+#include <cstdint>
 #include <cstdlib>
 #include <pthread.h>
 
@@ -38,6 +39,7 @@ namespace {
     AtexitEntry *g_array = nullptr;
     size_t capacity = 8;
     size_t count = 0;
+    bool g_finalizing = false;
     pthread_mutex_t g_atexit_mutex = PTHREAD_MUTEX_INITIALIZER;
     inline void atexit_lock() {
         pthread_mutex_lock(&g_atexit_mutex);
@@ -58,16 +60,32 @@ namespace {
 
         if (func != nullptr) {
             atexit_lock();
-            count++;
             if (!g_array) {
-                g_array = reinterpret_cast<AtexitEntry*>(malloc(capacity * sizeof(AtexitEntry)));
+                capacity = 8;
+                auto *fresh = reinterpret_cast<AtexitEntry*>(malloc(capacity * sizeof(AtexitEntry)));
+                if (!fresh) {
+                    atexit_unlock();
+                    return -1;
+                }
+                g_array = fresh;
             }
-            if (count > capacity) [[unlikely]] {
-                capacity *= 2;
-                g_array = reinterpret_cast<AtexitEntry*>(realloc(g_array, capacity * sizeof(AtexitEntry)));
+            if (count >= capacity) [[unlikely]] {
+                size_t new_capacity = capacity * 2;
+                if (new_capacity < capacity || new_capacity > SIZE_MAX / sizeof(AtexitEntry)) {
+                    atexit_unlock();
+                    return -1;
+                }
+                auto *grown = reinterpret_cast<AtexitEntry*>(realloc(g_array, new_capacity * sizeof(AtexitEntry)));
+                if (!grown) {
+                    atexit_unlock();
+                    return -1;
+                }
+                g_array = grown;
+                capacity = new_capacity;
             }
-            g_array[count - 1].fn = func;
-            g_array[count - 1].arg = arg;
+            g_array[count].fn = func;
+            g_array[count].arg = arg;
+            count++;
             result = 0;
             atexit_unlock();
         }
@@ -79,8 +97,14 @@ namespace {
     // https://cs.android.com/android/platform/superproject/main/+/main:bionic/libc/arch-common/bionic/crtbegin_so.c;l=34;drc=5501003be73b73de59044b44b12f6e20ba6e0021
     extern "C" [[gnu::used]] void __cxa_finalize(void * /* dso */) { // NOLINT(bugprone-reserved-identifier)
         atexit_lock();
+        if (g_finalizing) {
+            atexit_unlock();
+            return;
+        }
+        g_finalizing = true;
+
         restart:
-        if (count > 0) {
+        if (g_array && count > 0) {
             size_t total = count;
             for (size_t i = count - 1;; --i) {
                 if (g_array[i].fn == nullptr) {
@@ -102,9 +126,13 @@ namespace {
                 }
                 if (i == 0) break;
             }
-
-            free(g_array);
         }
+
+        free(g_array);
+        g_array = nullptr;
+        count = 0;
+        capacity = 8;
+        g_finalizing = false;
         atexit_unlock();
     }
 }

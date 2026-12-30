@@ -14,28 +14,32 @@
 #include <string>
 #include <vector>
 
+#include "config.h"
 #include "java_bridge.h"
 #include "log.h"
+#include "project_paths.h"
 #include "util.h"
 
 static constexpr const char *kStartSig =
     "([Ljava/lang/String;Ljava/lang/ClassLoader;Landroid/app/Application;)V";
 
-// ---- apk paths of this app from /proc/self/maps ----
-static std::vector<std::string> collect_apk_paths() {
+static std::string current_package() {
     std::string pkg;
-    {
-        FILE *f = fopen("/proc/self/cmdline", "rb");
-        if (f) {
-            char buf[512] = {0};
-            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-            fclose(f);
-            pkg.assign(buf, strnlen(buf, n));
-            // cmdline is "pkg" or "pkg:sub" — apk paths contain only "pkg".
-            auto colon = pkg.find(':');
-            if (colon != std::string::npos) pkg.erase(colon);
-        }
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (f) {
+        char buf[512] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        pkg.assign(buf, strnlen(buf, n));
+        // cmdline is "pkg" or "pkg:sub" — apk paths contain only "pkg".
+        auto colon = pkg.find(':');
+        if (colon != std::string::npos) pkg.erase(colon);
     }
+    return pkg;
+}
+
+// ---- apk paths of this app from /proc/self/maps ----
+static std::vector<std::string> collect_apk_paths(const std::string &pkg) {
     std::set<std::string> out;
     FILE *f = fopen("/proc/self/maps", "rb");
     if (!f) return {};
@@ -58,7 +62,14 @@ static std::vector<std::string> collect_apk_paths() {
 bool billing_init(JNIEnv *env) {
     if (!env) return false;
 
-    auto apks = collect_apk_paths();
+    std::string pkg = current_package();
+    auto cfg = load_config(project_paths().base, pkg);
+    if (!cfg.has_value() || !cfg->billing_enabled) {
+        flog("billing: disabled by config for %s\n", pkg.c_str());
+        return true;
+    }
+
+    auto apks = collect_apk_paths(pkg);
     if (apks.empty()) {
         flog("billing: no apk paths in /proc/self/maps\n");
         return false;

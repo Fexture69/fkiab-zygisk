@@ -1,6 +1,7 @@
 #include "sysapp.h"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -52,7 +53,7 @@ struct Reader {
     bool err = false;
 
     bool need(size_t k) {
-        if (i + k > n) { err = true; return false; }
+        if (k > n - i) { err = true; return false; }
         return true;
     }
     unsigned u8() { return need(1) ? (unsigned char)p[i++] : 0; }
@@ -130,8 +131,20 @@ struct Reader {
     }
 };
 
+bool path_is_system(const std::string &cp) {
+    static const char *kSystem[] = {"/system/", "/system_ext/", "/product/",
+                                    "/vendor/",  "/odm/",       "/apex/"};
+    for (const char *pre : kSystem) {
+        if (cp.compare(0, strlen(pre), pre) == 0) return true;
+    }
+    return false;  // includes /data/app/... (user) and anything else
+}
+
+}  // namespace
+
 bool decode_abx(const char *buf, size_t sz, std::string &out) {
-    if (sz < 4 || memcmp(buf, "ABX", 3) != 0) return false;
+    out.clear();
+    if (!buf || sz < 4 || memcmp(buf, "ABX\0", 4) != 0) return false;
     Reader r{buf, sz};
     r.i = 4;
     std::vector<std::string> pool;
@@ -183,40 +196,26 @@ bool decode_abx(const char *buf, size_t sz, std::string &out) {
     return !r.err;
 }
 
-bool path_is_system(const std::string &cp) {
-    static const char *kSystem[] = {"/system/", "/system_ext/", "/product/",
-                                    "/vendor/",  "/odm/",       "/apex/"};
-    for (const char *pre : kSystem) {
-        if (cp.compare(0, strlen(pre), pre) == 0) return true;
-    }
-    return false;  // includes /data/app/... (user) and anything else
-}
-
-}  // namespace
-
-bool is_system_package(const std::string &pkg) {
-    FILE *f = fopen(kPkgsPath, "rb");
-    if (!f) {
-        LOGW("syscheck: cannot read %s (%s) -- fail-closed (system)", kPkgsPath,
-             strerror(errno));
+bool is_system_package_from_data(const char *buf, size_t sz, const std::string &pkg) {
+    if (pkg.empty()) {
+        LOGW("syscheck: empty package name -- fail-closed (system)");
         return true;
     }
-    std::string buf;
-    char tmp[16384];
-    size_t got;
-    while ((got = fread(tmp, 1, sizeof(tmp), f)) > 0) buf.append(tmp, got);
-    fclose(f);
+    if (!buf && sz > 0) {
+        LOGW("syscheck: null buffer -- fail-closed (system)");
+        return true;
+    }
 
     std::string xml;
-    if (!decode_abx(buf.data(), buf.size(), xml)) {
+    if (!decode_abx(buf, sz, xml)) {
         // Android <= 8.1 stores plain-text packages.xml; ABX only exists
         // from Android 9 on. Accept it when the first non-space char is '<'.
         size_t k = 0;
-        while (k < buf.size() && (buf[k] == ' ' || buf[k] == '\t' ||
-                                  buf[k] == '\r' || buf[k] == '\n'))
+        while (k < sz && (buf[k] == ' ' || buf[k] == '\t' ||
+                          buf[k] == '\r' || buf[k] == '\n'))
             k++;
-        if (k < buf.size() && buf[k] == '<') {
-            xml = std::move(buf);
+        if (k < sz && buf[k] == '<') {
+            xml.assign(buf, sz);
         } else {
             LOGW("syscheck: packages.xml decode failed -- fail-closed (system)");
             return true;
@@ -259,4 +258,20 @@ bool is_system_package(const std::string &pkg) {
     LOGW("syscheck: %s not found in packages.xml -- fail-closed (system)",
          pkg.c_str());
     return true;
+}
+
+bool is_system_package(const std::string &pkg) {
+    FILE *f = fopen(kPkgsPath, "rb");
+    if (!f) {
+        LOGW("syscheck: cannot read %s (%s) -- fail-closed (system)", kPkgsPath,
+             strerror(errno));
+        return true;
+    }
+    std::string buf;
+    char tmp[16384];
+    size_t got;
+    while ((got = fread(tmp, 1, sizeof(tmp), f)) > 0) buf.append(tmp, got);
+    fclose(f);
+
+    return is_system_package_from_data(buf.data(), buf.size(), pkg);
 }

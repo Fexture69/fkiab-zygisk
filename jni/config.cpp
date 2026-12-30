@@ -26,13 +26,12 @@ static std::optional<std::vector<std::string>> deserialize_libraries(const rapid
             return std::nullopt;
         }
 
-        auto &path = library["path"];
-        if (!path.IsString()) {
+        if (!library.HasMember("path") || !library["path"].IsString()) {
             LOGE("invalid config: expected injected_libraries.path to be a string");
             return std::nullopt;
         }
 
-        result.emplace_back(path.GetString());
+        result.emplace_back(library["path"].GetString());
     }
 
     return result;
@@ -45,19 +44,17 @@ static std::optional<child_gating_config> deserialize_child_gating_config(const 
 
     child_gating_config result = {};
 
-    auto &enabled = doc["enabled"];
-    if (!enabled.IsBool()) {
+    if (!doc.HasMember("enabled") || !doc["enabled"].IsBool()) {
         LOGE("invalid config: expected child_gating.enabled members to be a bool");
         return std::nullopt;
     }
-    result.enabled = enabled.GetBool();
+    result.enabled = doc["enabled"].GetBool();
 
-    auto &mode = doc["mode"];
-    if (!mode.IsString()) {
+    if (!doc.HasMember("mode") || !doc["mode"].IsString()) {
         LOGE("invalid config: expected child_gating.mode members to be a string");
         return std::nullopt;
     }
-    result.mode = mode.GetString();
+    result.mode = doc["mode"].GetString();
 
     if (doc.HasMember("injected_libraries")) {
         auto injected_libraries = deserialize_libraries(doc["injected_libraries"]);
@@ -78,36 +75,35 @@ static std::optional<target_config> deserialize_target_config(const rapidjson::V
 
     target_config result = {};
 
-    auto &app_name = doc["app_name"];
-    if (!app_name.IsString()) {
+    if (!doc.HasMember("app_name") || !doc["app_name"].IsString()) {
         LOGE("expected config target to have a valid app_name");
         return std::nullopt;
     }
-    result.app_name = app_name.GetString();
+    result.app_name = doc["app_name"].GetString();
 
-    auto &enabled = doc["enabled"];
-    if (!enabled.IsBool()) {
+    if (!doc.HasMember("enabled") || !doc["enabled"].IsBool()) {
         LOGE("invalid config: expected targets.enabled members to be a bool");
         return std::nullopt;
     }
-    result.enabled = enabled.GetBool();
+    result.enabled = doc["enabled"].GetBool();
 
-    auto &kernel_assisted_evasion = doc["kernel_assisted_evasion"];
-    if (!kernel_assisted_evasion.IsBool()) {
+    if (!doc.HasMember("kernel_assisted_evasion") || !doc["kernel_assisted_evasion"].IsBool()) {
         LOGE("invalid config: expected kernel_assisted_evasion members to be a bool");
         return std::nullopt;
     }
-    result.kernel_assisted_evasion = kernel_assisted_evasion.IsBool() ? kernel_assisted_evasion.GetBool() : false;
+    result.kernel_assisted_evasion = doc["kernel_assisted_evasion"].GetBool();
 
-    auto &start_up_delay_ms = doc["start_up_delay_ms"];
-    if (!start_up_delay_ms.IsUint64()) {
+    if (!doc.HasMember("start_up_delay_ms") || !doc["start_up_delay_ms"].IsUint64()) {
         LOGE("expected config target start_up_delay_ms to be an uint64");
         return std::nullopt;
     }
-    result.start_up_delay_ms = start_up_delay_ms.GetUint64();
+    result.start_up_delay_ms = doc["start_up_delay_ms"].GetUint64();
 
-    auto &injected_libaries = doc["injected_libraries"];
-    auto deserialized_libraries = deserialize_libraries(injected_libaries);
+    if (!doc.HasMember("injected_libraries")) {
+        LOGE("invalid config: missing injected_libraries");
+        return std::nullopt;
+    }
+    auto deserialized_libraries = deserialize_libraries(doc["injected_libraries"]);
     if (!deserialized_libraries.has_value()) {
         return std::nullopt;
     }
@@ -134,6 +130,18 @@ static std::optional<target_config> deserialize_target_config(const rapidjson::V
             return std::nullopt;
         }
         result.remap_module = remap.GetBool();
+    }
+
+    // OPTIONAL boolean for Java billing helper (IabModule).
+    // default true for backwards compatibility.
+    result.billing_enabled = true;
+    if (doc.HasMember("billing_enabled")) {
+        auto &billing = doc["billing_enabled"];
+        if (!billing.IsBool()) {
+            LOGE("invalid config: billing_enabled must be a bool");
+            return std::nullopt;
+        }
+        result.billing_enabled = billing.GetBool();
     }
 
     if (doc.HasMember("child_gating")) {
@@ -199,15 +207,28 @@ static std::optional<target_config> load_simple_config(std::string const &module
     cfg.kernel_assisted_evasion = true;
     cfg.remap_libraries = parse_bool_option(module_dir, "remap_libraries", true);
     cfg.remap_module = parse_bool_option(module_dir, "remap_module", false);
+    cfg.billing_enabled = parse_bool_option(module_dir, "billing_enabled", true);
     cfg.injected_libraries = parse_injected_libraries(module_dir);
 
     return cfg;
 }
 
-static std::optional<target_config> load_advanced_config(std::string const &module_dir, std::string const &app_name) {
+enum class AdvancedConfigStatus {
+    Found,
+    NotFound,
+    Invalid,
+    TargetNotFound,
+};
+
+struct AdvancedConfigResult {
+    AdvancedConfigStatus status;
+    std::optional<target_config> config;
+};
+
+static AdvancedConfigResult load_advanced_config(std::string const &module_dir, std::string const &app_name) {
     std::ifstream config_file(module_dir + "/config.json");
     if (!config_file.is_open()) {
-        return std::nullopt;
+        return {AdvancedConfigStatus::NotFound, std::nullopt};
     }
 
     rapidjson::IStreamWrapper config_stream{config_file};
@@ -220,40 +241,48 @@ static std::optional<target_config> load_advanced_config(std::string const &modu
         LOGE("config is not a valid json file offset %u: %s",
              (unsigned) doc.GetErrorOffset(),
              GetParseError_En(doc.GetParseError()));
-        return std::nullopt;
+        return {AdvancedConfigStatus::Invalid, std::nullopt};
     }
 
     if (!doc.IsObject()) {
         LOGE("config expected a json root object");
-        return std::nullopt;
+        return {AdvancedConfigStatus::Invalid, std::nullopt};
     }
 
-    auto &targets = doc["targets"];
-    if (!targets.IsArray()) {
+    if (!doc.HasMember("targets") || !doc["targets"].IsArray()) {
         LOGE("expected config targets to be an array");
-        return std::nullopt;
+        return {AdvancedConfigStatus::Invalid, std::nullopt};
     }
+    auto &targets = doc["targets"];
 
     for (rapidjson::SizeType i = 0; i < targets.Size(); i++) {
         auto deserialized_target = deserialize_target_config(targets[i]);
         if (!deserialized_target.has_value()) {
-            return std::nullopt;
+            return {AdvancedConfigStatus::Invalid, std::nullopt};
         }
 
         auto target = deserialized_target.value();
         if (target.app_name == app_name) {
-            return target;
+            return {AdvancedConfigStatus::Found, target};
         }
     }
 
-    return std::nullopt;
+    return {AdvancedConfigStatus::TargetNotFound, std::nullopt};
 }
 
 std::optional<target_config> load_config(std::string const &module_dir, std::string const &app_name) {
-    auto cfg = load_advanced_config(module_dir, app_name);
-    if (cfg.has_value()) {
-        return cfg;
+    auto adv = load_advanced_config(module_dir, app_name);
+    if (adv.status == AdvancedConfigStatus::Found) {
+        return adv.config;
+    }
+    if (adv.status == AdvancedConfigStatus::NotFound) {
+        return load_simple_config(module_dir, app_name);
     }
 
-    return load_simple_config(module_dir, app_name);
+    // Fail closed when config.json exists but is malformed or omits this target:
+    // never silently fall back to simple defaults (which set enabled = true).
+    LOGW("config.json present but %s for '%s' -- failing closed",
+         adv.status == AdvancedConfigStatus::Invalid ? "invalid" : "target not listed",
+         app_name.c_str());
+    return std::nullopt;
 }
