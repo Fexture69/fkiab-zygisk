@@ -92,6 +92,23 @@ function createBridgeEnv() {
         return v;
     }
 
+    // Envelope helpers: the native call entry points wrap results as
+    // {ok:true,value} or {ok:false,error}. Scripts may throw a JavaThrow to
+    // emulate a Java method throwing.
+    class JavaThrow { constructor(cls, msg) { this.cls = cls; this.msg = msg; } }
+    function okEnv(value) { return { ok: true, value: toWireJsonValue(value) }; }
+    function errEnv(e) {
+        if (e instanceof JavaThrow) {
+            return { ok: false, error: { class: e.cls, message: e.msg, '$h': null } };
+        }
+        return { ok: false, error: { class: 'java.lang.RuntimeException',
+                                     message: String(e && e.message ? e.message : e), '$h': null } };
+    }
+    function runEnveloped(fn) {
+        try { return allocUtf8(JSON.stringify(okEnv(fn()))); }
+        catch (e) { return allocUtf8(JSON.stringify(errEnv(e))); }
+    }
+
     function fromWireJsonValue(v) {
         if (v && typeof v === 'object' && typeof v.$h === 'string') {
             return ptr(v.$h);
@@ -311,7 +328,7 @@ function createBridgeEnv() {
                 if (rec0) rec0.data = ret;
             }
         }
-        return allocUtf8(JSON.stringify(toWireJsonValue(ret)));
+        return allocUtf8(JSON.stringify(okEnv(ret)));
     });
     regNative('boxJson', (typeChar, jsonPtr) => {
         counters.boxJsonCalls++;
@@ -325,17 +342,16 @@ function createBridgeEnv() {
         const name = namePtr.readCString();
         const sig = sigPtr.readCString();
         const args = JSON.parse(argsJsonPtr.readCString()).map(fromWireJsonValue);
-        const ret = invokeJavaMethod(clsName, name, sig, null, args);
-        return allocUtf8(JSON.stringify(toWireJsonValue(ret)));
+        return runEnveloped(() => invokeJavaMethod(clsName, name, sig, null, args));
     });
     regNative('callVirtualJson', (objPtr, namePtr, sigPtr, argsJsonPtr) => {
         const obj = objects.get(objPtr._addr);
-        if (!obj) throw new Error('callVirtualJson: unknown object ' + objPtr);
+        if (!obj) return allocUtf8(JSON.stringify(errEnv(new JavaThrow(
+            'java.lang.NullPointerException', 'null receiver'))));
         const name = namePtr.readCString();
         const sig = sigPtr.readCString();
         const args = JSON.parse(argsJsonPtr.readCString()).map(fromWireJsonValue);
-        const ret = invokeJavaMethod(obj.className, name, sig, objPtr, args);
-        return allocUtf8(JSON.stringify(toWireJsonValue(ret)));
+        return runEnveloped(() => invokeJavaMethod(obj.className, name, sig, objPtr, args));
     });
     regNative('newObjectJson', (clsPtr, sigPtr, argsJsonPtr) => {
         counters.newObjectCalls++;
@@ -346,7 +362,7 @@ function createBridgeEnv() {
         const ctor = cls && cls.ctors.get(sig);
         if (!ctor) {
             const h0 = allocObject(clsName, {});
-            return allocUtf8(JSON.stringify({ $h: h0.toString() }));
+            return allocUtf8(JSON.stringify({ ok: true, value: { $h: h0.toString() } }));
         }
         // Register the "this" object up front so a constructor hook (which
         // runs before the object exists in ART terms) can reach it, then run
@@ -357,7 +373,7 @@ function createBridgeEnv() {
         if (!hook) {
             const data = ctor.apply(null, args);
             objects.set(h._addr, { className: clsName, data: data || {} });
-            return allocUtf8(JSON.stringify({ $h: h.toString() }));
+            return allocUtf8(JSON.stringify({ ok: true, value: { $h: h.toString() } }));
         }
         const rawArgs = [toWireJsonValue(h)].concat(args.map(toWireJsonValue));
         const argsAddr = allocAddr();
@@ -371,7 +387,10 @@ function createBridgeEnv() {
                 const data = ctor.apply(null, finalArgs.slice(1));
                 objects.set(h._addr, { className: clsName, data: data || {} });
             }
-            return allocUtf8(JSON.stringify({ $h: h.toString() }));
+            return allocUtf8(JSON.stringify({ ok: true, value: { $h: h.toString() } }));
+        } catch (e) {
+            // A throwing <init> must surface as a JavaException, not a crash.
+            return allocUtf8(JSON.stringify(errEnv(e)));
         } finally {
             callFrames.delete(argsAddr);
             ptrSlots.delete(outAddr);
@@ -383,7 +402,7 @@ function createBridgeEnv() {
         const name = namePtr.readCString();
         if (!obj) return allocUtf8('null');
         const v = obj.data[name];
-        return allocUtf8(JSON.stringify(toWireJsonValue(v === undefined ? null : v)));
+        return allocUtf8(JSON.stringify(okEnv(v === undefined ? null : v)));
     });
     regNative('setFieldJson', (objPtr, namePtr, sigPtr, jsonPtr) => {
         const obj = objects.get(objPtr._addr);
@@ -398,7 +417,7 @@ function createBridgeEnv() {
         const name = namePtr.readCString();
         if (!cls) return allocUtf8('null');
         const v = cls.staticFields.has(name) ? cls.staticFields.get(name) : null;
-        return allocUtf8(JSON.stringify(toWireJsonValue(v)));
+        return allocUtf8(JSON.stringify(okEnv(v)));
     });
     regNative('setStaticFieldJson', (clsPtr, namePtr, sigPtr, jsonPtr) => {
         const clsName = classHandles.get(clsPtr._addr);
@@ -421,6 +440,96 @@ function createBridgeEnv() {
         const name = namePtr.readCString();
         const cls = classes.get(name);
         return allocUtf8((cls && cls.superName) || '');
+    });
+    // Array element access, mirroring jb_arrayGetJson/jb_arraySetJson: the
+    // component type comes from the array's own class, and primitives are
+    // returned as plain JSON scalars (not boxed handles) just like native.
+    function arrayElemType(o) {
+        const sig = javaArraySig(o.className);
+        if (!sig) return 'L';
+        return sig[1] === 'L' ? 'L' : sig[1];
+    }
+    regNative('arrayLength', (arrPtr) => {
+        const o = objects.get(arrPtr._addr);
+        if (!o || !javaArraySig(o.className)) return -1;
+        return (o.data.elements || []).length;
+    });
+    regNative('arrayGetJson', (arrPtr, idx) => {
+        const o = objects.get(arrPtr._addr);
+        if (!o) return allocUtf8('{"ok":false,"error":{"class":"java.lang.NullPointerException","message":"array is null","$h":null}}');
+        const els = o.data.elements || [];
+        if (idx < 0 || idx >= els.length) {
+            return allocUtf8(JSON.stringify({ ok: false, error: {
+                class: 'java.lang.ArrayIndexOutOfBoundsException',
+                message: 'index ' + idx + ' out of bounds for length ' + els.length,
+                $h: null } }));
+        }
+        return allocUtf8(JSON.stringify(okEnv(els[idx])));
+    });
+    regNative('arraySetJson', (arrPtr, idx, jsonPtr) => {
+        const o = objects.get(arrPtr._addr);
+        if (!o) return 0;
+        const els = o.data.elements;
+        if (!els || idx < 0 || idx >= els.length) return 0;
+        els[idx] = fromWireJsonValue(JSON.parse(jsonPtr.readCString()));
+        return 1;
+    });
+    // java.lang.Class.getName() format used by the native array accessors to
+    // infer the component type: "[I", "[Ljava.lang.String;". The harness
+    // tags arrays with the dotted form ("int[]", "java.lang.String[]"), so
+    // both shapes are accepted here.
+    function javaArraySig(className) {
+        if (/^\[/.test(className)) return className;
+        if (!className.endsWith('[]')) return null;
+        const comp = className.slice(0, -2);
+        if (comp === 'int') return '[I';
+        if (comp === 'boolean') return '[Z';
+        if (comp === 'byte') return '[B';
+        if (comp === 'short') return '[S';
+        if (comp === 'char') return '[C';
+        if (comp === 'long') return '[J';
+        if (comp === 'float') return '[F';
+        if (comp === 'double') return '[D';
+        return '[L' + comp + ';';
+    }
+
+    // Non-virtual (superclass) call: resolve the implementation on the named
+    // class itself, ignoring the receiver's runtime class. That is what JNI's
+    // CallNonvirtual*MethodA does, and it is what makes a 3-level chain
+    // A->B->C call B's body from a C instance via $super.
+    regNative('callSuperJson', (objPtr, superPtr, namePtr, sigPtr, argsJsonPtr) => {
+        const obj = objects.get(objPtr._addr);
+        const superName = superPtr.readCString();
+        if (!obj) return allocUtf8('{"ok":false,"error":{"class":"java.lang.NullPointerException","message":"null receiver","$h":null}}');
+        const name = namePtr.readCString();
+        const sig = sigPtr.readCString();
+        const args = JSON.parse(argsJsonPtr.readCString()).map(fromWireJsonValue);
+        // Exact (name, sig) on superName, then its super chain, but never the
+        // receiver's own overrides: only the receiver's ancestry below the
+        // named class is considered.
+        let fn = null;
+        let cur = superName;
+        let guard = 0;
+        while (cur && guard++ < 32) {
+            const c = classes.get(cur);
+            if (!c) break;
+            const f = c.impls.get(name + sig) ||
+                      c.impls.get(name) ||
+                      (name === '<init>' ? c.ctors.get(sig) : null);
+            if (f) { fn = f; break; }
+            cur = c.superName || null;
+        }
+        if (!fn) {
+            return allocUtf8(JSON.stringify({ ok: false, error: {
+                class: 'java.lang.NoSuchMethodError',
+                message: name + sig + ' not found on ' + superName, $h: null } }));
+        }
+        try {
+            const ret = fn.apply(obj, args);
+            return allocUtf8(JSON.stringify(okEnv(ret)));
+        } catch (e) {
+            return allocUtf8(JSON.stringify(errEnv(e)));
+        }
     });
     regNative('isSameObject', (a, b) => {
         counters.isSameObjectCalls++;
@@ -495,6 +604,7 @@ function createBridgeEnv() {
         invokeJavaMethod,
         ptr,
         jbTable,
+        JavaThrow,
     };
 }
 

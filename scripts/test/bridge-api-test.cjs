@@ -10,7 +10,7 @@ const assert = require('assert');
 const { createBridgeEnv } = require('./bridge-harness.cjs');
 
 const env = createBridgeEnv();
-const { Java, SKIP, counters } = env;
+const { Java, SKIP, counters, JavaThrow } = env;
 
 // ---- fake Android / sample classes -------------------------------------
 env.registerClass('android.os.Build$VERSION', {
@@ -77,6 +77,39 @@ env.registerClass('com.example.Child', {
     methods: [{ name: 'childMethod', sig: '()I', static: false }],
     fields: [{ name: 'own', sig: 'I', static: false }],
     impls: { 'childMethod()I': () => 4 },
+});
+
+// Throwing methods: the native call path must surface these as JavaException
+// instead of a silently-null return.
+env.registerClass('com.example.Thrower', {
+    methods: [
+        { name: 'boom', sig: '()V', static: true },
+        { name: 'fail', sig: '(I)Ljava/lang/String;', static: true },
+    ],
+    impls: {
+        'boom()V': () => { throw new JavaThrow('java.lang.IllegalStateException', 'kaboom'); },
+        'fail(I)Ljava/lang/String;': (n) => {
+            throw new JavaThrow('java.lang.IllegalArgumentException',
+                                'bad value ' + n + ' (must be > 0)');
+        },
+    },
+});
+
+// Three-level chain A -> B -> C, all overriding the same method, so $super
+// can be proven to hit the *immediate* parent and not the grandparent.
+env.registerClass('com.example.A', {
+    methods: [{ name: 'who', sig: '()Ljava/lang/String;', static: false }],
+    impls: { 'who()Ljava/lang/String;': () => 'A' },
+});
+env.registerClass('com.example.B', {
+    superName: 'com.example.A',
+    methods: [{ name: 'who', sig: '()Ljava/lang/String;', static: false }],
+    impls: { 'who()Ljava/lang/String;': () => 'B' },
+});
+env.registerClass('com.example.C', {
+    superName: 'com.example.B',
+    methods: [{ name: 'who', sig: '()Ljava/lang/String;', static: false }],
+    impls: { 'who()Ljava/lang/String;': () => 'C' },
 });
 
 // ---- 1. facts, constants, performNow -----------------------------------
@@ -388,6 +421,144 @@ env.registerClass('com.example.Child', {
     // the returned value is still a plain array
     assert.ok(Array.isArray(Java._sigArgs('(I)V')));
     console.log('PASS [8/8] sigArgs rejects malformed input fast, keeps valid output');
+}
+
+// ---- 9. Java exceptions surface as JavaException ----------------------
+{
+    const Thrower = Java.use('com.example.Thrower');
+
+    // void method: throws, message and class preserved
+    let caught = null;
+    try { Thrower.boom(); } catch (e) { caught = e; }
+    assert.ok(caught, 'boom() must throw');
+    assert.strictEqual(caught.name, 'JavaException');
+    assert.strictEqual(caught.javaClass, 'java.lang.IllegalStateException');
+    assert.strictEqual(caught.message, 'kaboom');
+    // Error-shaped: carries a stack. (bridge.js runs in its own vm realm in
+    // this harness, so `instanceof Error` is realm-specific; on device QuickJS
+    // evaluates it in the single global realm.)
+    assert.strictEqual(typeof caught.stack, 'string');
+    assert.strictEqual(caught.toString(), 'kaboom');
+
+    // non-void method with an argument: the thrown message survives
+    caught = null;
+    try { Thrower.fail(-3); } catch (e) { caught = e; }
+    assert.ok(caught, 'fail() must throw');
+    assert.strictEqual(caught.javaClass, 'java.lang.IllegalArgumentException');
+    assert.match(caught.message, /bad value -3/);
+    // no Throwable handle in this scenario -> $h is null, not a wild pointer
+    assert.strictEqual(caught.$h, null);
+
+    // the same envelope path still returns normally for non-throwing calls
+    const Sample = Java.use('com.example.Sample');
+    const inst = Java.J(env.allocObject('com.example.Sample', {}), 'com.example.Sample');
+    assert.strictEqual(Sample.foo.call(inst), 7);
+
+    console.log('PASS [9/12] Java throws surface as JavaException with class/message/$h');
+}
+
+// ---- 10. Java.array is indexable and sized ------------------------------
+{
+    // object component
+    const strs = Java.array('java.lang.String', ['alpha', 'beta', 'gamma']);
+    assert.strictEqual(strs._cls, 'java.lang.String[]');
+    assert.strictEqual(strs.length, 3);
+    assert.strictEqual(strs[0], 'alpha');
+    assert.strictEqual(strs[2], 'gamma');
+
+    // out-of-range read surfaces as a Java exception, not undefined
+    assert.throws(() => strs[99], (e) =>
+        e.name === 'JavaException' &&
+        e.javaClass === 'java.lang.ArrayIndexOutOfBoundsException');
+
+    // write then read back
+    strs[1] = 'BETA';
+    assert.strictEqual(strs[1], 'BETA');
+
+    // primitive component: numbers stay numbers
+    const ints = Java.array('int', [10, 20, 30]);
+    assert.strictEqual(ints.length, 3);
+    assert.strictEqual(ints[0], 10);
+    assert.strictEqual(typeof ints[1], 'number');
+    ints[2] = 99;
+    assert.strictEqual(ints[2], 99);
+
+    // boolean component
+    const bools = Java.array('boolean', [true, false]);
+    assert.strictEqual(bools[0], true);
+    assert.strictEqual(bools[1], false);
+
+    // `in` follows the array bounds rather than being always true
+    assert.ok(0 in strs);
+    assert.ok(!(5 in strs));
+
+    // length on a non-array wrapper throws rather than lying
+    const inst = env.allocObject('com.example.Sample', {});
+    assert.throws(() => Java.J(inst, 'com.example.Sample').length, /not a Java array/);
+
+    console.log('PASS [10/12] Java.array indexing, length, element writes, bounds');
+}
+
+// ---- 11. $super dispatches non-virtually to the immediate parent -------
+{
+    // C extends B extends A, each overriding who().
+    const C = Java.use('com.example.C');
+    const inst = Java.J(env.allocObject('com.example.C', {}), 'com.example.C');
+
+    // normal virtual call hits C
+    assert.strictEqual(C.who.call(inst), 'C');
+
+    // $super from C must hit B, not A: proves the superclass is derived once
+    // and not re-derived from the already-resolved class.
+    assert.strictEqual(inst.$super.who(), 'B');
+
+    // $super on an explicit overload form too
+    const ov = C.who.overload();
+    assert.strictEqual(inst.$super.who.overload().call(), 'B');
+    assert.strictEqual(ov.sig, '()Ljava/lang/String;');
+
+    // explicit non-virtual API targets the declaring class's parent:
+    // C.who.callSuper -> B, and B.who.callSuper -> A. Together with the
+    // $super result above this pins down one-generation-at-a-time resolution.
+    assert.strictEqual(C.who.callSuper(inst), 'B');
+    const B = Java.use('com.example.B');
+    assert.strictEqual(B.who.callSuper(inst), 'A');
+
+    // a class with no superclass has nothing to call non-virtually
+    const A = Java.use('com.example.A');
+    assert.throws(() => A.who.callSuper(Java.J(env.allocObject('com.example.A', {}), 'com.example.A')),
+                  /no superclass/);
+
+    console.log('PASS [11/12] $super calls the immediate parent non-virtually');
+}
+
+// ---- 12. exception envelope does not leak into unrelated returns -------
+{
+    // A throwing call must not poison the next call through the same path.
+    const Thrower = Java.use('com.example.Thrower');
+    assert.throws(() => Thrower.boom(), (e) => e.javaClass === 'java.lang.IllegalStateException');
+    const Sample = Java.use('com.example.Sample');
+    const sInst = Java.J(env.allocObject('com.example.Sample', {}), 'com.example.Sample');
+    assert.strictEqual(Sample.foo.call(sInst), 7,
+        'a previous Java throw must not leak into the next call');
+
+    // Hook bodies keep their documented contract: a JS throw inside an
+    // implementation is logged and the original runs, rather than escaping.
+    const raw = env.allocObject('com.example.Sample', {});
+    const ov = Sample.foo.overload();
+    ov.implementation = function () {
+        throw new JavaThrow('java.lang.RuntimeException', 'hook blew up');
+    };
+    assert.strictEqual(env.invokeJavaMethod('com.example.Sample', 'foo', '()I', raw, []), 7);
+    assert.ok(env.logs.some((l) => /hook impl threw/.test(l)),
+        'the hook error must be logged, not swallowed silently');
+    ov.implementation = null;
+
+    // field getters use the same envelope and must unwrap cleanly
+    Sample.TAG.value = 'envelope-test';
+    assert.strictEqual(Sample.TAG.value, 'envelope-test');
+
+    console.log('PASS [12/12] exceptions do not leak; hook throws log and fall through');
 }
 
 console.log('ALL BRIDGE API TESTS PASSED');

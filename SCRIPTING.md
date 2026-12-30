@@ -84,9 +84,16 @@ Java.perform(function () {
 - `Java.isMainThread()` — `true` when called on the Android main thread (`Looper.myLooper()` is `Looper.getMainLooper()`).
 - `Java.ACC_PUBLIC` … `Java.ACC_SYNTHETIC` — JVM access-flag constants with the same values as frida (`0x0001` … `0x1000`).
 - `Java.use(className)` — looks up `className` across the app's `ClassLoader` chain and returns a `JClass` wrapper with `$className`, `$handle`, `$new(...)`, `$methods`, and `$fields`. Methods, static fields and instance fields are resolved lazily on the wrapper.
-- `Java.array(componentType, elements)` — creates a Java array (`JObj`) tagged as `<componentType>[]` for overload matching:
+- `Java.array(componentType, elements)` — creates a Java array (`JObj`) tagged as `<componentType>[]` for overload matching. The result is a real array wrapper: `arr.length`, `arr[i]` and `arr[i] = x` work, primitives stay numbers/booleans, and an out-of-range index throws a `JavaException` (`java.lang.ArrayIndexOutOfBoundsException`):
   ```js
   const arr = Java.array("java.lang.String", ["sku_pro", "sku_vip"]);
+  arr.length;      // 2
+  arr[0];          // "sku_pro"
+  arr[1] = "sku_vip2";
+  arr[9];          // throws JavaException (ArrayIndexOutOfBoundsException)
+
+  const ints = Java.array("int", [1, 2, 3]);
+  ints[1];         // 2 (a number, not a boxed handle)
   ```
 - `Java.cast(obj, klass)` — re-tags an existing `JObj` handle in place with `klass.$className`.
 - `Java.retain(obj)` — returns a new wrapper over the same object with its own JNI global ref (`obj.$clone()` does the same). Use it to keep a hook argument after the hook callback returns.
@@ -106,6 +113,56 @@ so it is valid while the hook callback runs; keep it beyond that with `Java.reta
 - `obj.$isSameObject(other)` — `true` when both wrappers refer to the same Java object
   (JNI `IsSameObject`); `false` for `null`, disposed, or different objects.
 - `obj.$getHandle()` — the raw handle, throwing if the wrapper is disposed.
+
+### Java Exceptions (`JavaException`)
+
+When a Java method called from a script throws, the bridge surfaces it as a real JS
+error instead of returning `null`:
+
+```js
+try {
+  Klass.riskyCall();
+} catch (e) {
+  if (e.name === 'JavaException') {
+    console.log(e.javaClass);  // e.g. 'java.lang.IllegalStateException'
+    console.log(e.message);    // Throwable.getMessage()
+    e.$h;                      // JObj over the Throwable, or null
+  }
+}
+```
+
+- `e.name` is always `'JavaException'`; `e instanceof Error` is true on device.
+- `e.javaClass` is the fully-qualified Throwable class name from `getClass().getName()`.
+- `e.message` is `Throwable.getMessage()` (already truncated at 1024 characters), so
+  `e.javaClass + ': ' + e.message` does not duplicate the class name.
+- `e.$h` is a `JObj` wrapping the Throwable (usable as an argument, e.g. to re-throw or
+  log it), or `null` when no handle could be retained. It owns one global ref like any
+  other `JObj`, so `e.$h.$dispose()` is safe when you are done with it.
+- The same envelope covers method calls, constructor calls, field reads and array
+  element reads.
+- **Hook bodies are different**: a throw inside `.implementation` is caught and logged
+  (`hook impl threw: …`), then the original method runs. Exceptions are not propagated
+  through the hooked Java frame.
+
+### Calling a Superclass Method (`$super`)
+
+`obj.$super.method(...)` runs the superclass implementation non-virtually (JNI
+`CallNonvirtual*MethodA`), bypassing an override on `obj`'s own class:
+
+```js
+const inst = Java.use('com.example.Child').$new();
+inst.toString();          // Child's override
+inst.$super.toString();   // the parent's implementation
+```
+
+- Resolution is one generation at a time: from `C extends B extends A`, `inst.$super.m()`
+  on a `C` instance runs `B`'s body, never `A`'s.
+- `.overload(...)` works the same way: `inst.$super.m.overload('int').call(7)`.
+- A class whose superclass is `java.lang.Object` (or that reports none) throws
+  `… has no superclass …`.
+- Explicit form for a whole class: `Java.use('com.example.B').m.overload().callSuper(inst)`
+  invokes `m` as declared on `B`'s parent. This is distinct from `callOriginal(...)`,
+  which runs the *unhooked original* of the same method and only works inside a hook.
 
 ### Overloads, Hooks, and `SKIP`
 
@@ -181,7 +238,7 @@ user.balance.value = 100;                             // uses JNI Get/Set<Type>F
 - Instance fields are read/written on an instance `JObj`. Accessing an instance field through the class wrapper throws `Cannot access an instance field without an instance`.
 - **Method/field name collisions** follow frida: a method keeps its bare name and a field that shares it is exposed with a leading `_` (repeated while it still collides). A name starting with `$` also gets a `_` prefix, so a field `foo` colliding with method `foo` is `obj._foo`, and a field `$bar` is `obj._$bar`.
 - Object/array fields accept a `JObj`, a JS string (for `L`-type fields, boxed as `java.lang.String`) or `null`; primitive fields accept numbers/booleans, and `char` also accepts a 1-character string. Any other value throws instead of silently writing `null`.
-- Reading a field that cannot be resolved (or a pending Java exception) returns `null`; a failed write throws.
+- Reading a field that cannot be resolved returns `null`; a pending Java exception throws `JavaException`, and a failed write throws.
 - `Klass.$fields` (`{ static: Map, instance: Map }`) still holds the raw field names mapped to their JNI signatures for introspection.
 
 ## Lazy `Il2Cpp` Loading

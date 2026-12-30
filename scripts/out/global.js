@@ -29,7 +29,11 @@
         jb_sigOf: "sigOf",
         jb_isSameObject: "isSameObject",
         jb_newGlobalRef: "newGlobalRef",
-        jb_superclassName: "superclassName"
+        jb_superclassName: "superclassName",
+        jb_arrayLength: "arrayLength",
+        jb_arrayGetJson: "arrayGetJson",
+        jb_arraySetJson: "arraySetJson",
+        jb_callSuperJson: "callSuperJson"
       };
       const k = map[name];
       if (k && __JB_ADDR[k]) return ptr(__JB_ADDR[k]);
@@ -74,7 +78,11 @@
     release: new NativeFunction(exp("jb_release"), "void", ["pointer"]),
     isSameObject: new NativeFunction(exp("jb_isSameObject"), "int", ["pointer", "pointer"]),
     newGlobalRef: new NativeFunction(exp("jb_newGlobalRef"), "pointer", ["pointer"]),
-    superclassName: new NativeFunction(exp("jb_superclassName"), "pointer", ["pointer"])
+    superclassName: new NativeFunction(exp("jb_superclassName"), "pointer", ["pointer"]),
+    arrayLength: new NativeFunction(exp("jb_arrayLength"), "int", ["pointer"]),
+    arrayGetJson: new NativeFunction(exp("jb_arrayGetJson"), "pointer", ["pointer", "int"]),
+    arraySetJson: new NativeFunction(exp("jb_arraySetJson"), "int", ["pointer", "int", "pointer"]),
+    callSuperJson: new NativeFunction(exp("jb_callSuperJson"), "pointer", ["pointer", "pointer", "pointer", "pointer", "pointer"])
   };
   var HOOK_ERRORS = {
     "-1": "method not found or invalid argument",
@@ -169,7 +177,10 @@
   }
   function objectClassOf(sig) {
     if (!sig) return null;
-    return sig.startsWith("L") || sig.startsWith("[") ? jniTypeToUser(sig) : null;
+    if (sig.startsWith("L") && sig.endsWith(";")) return sig.slice(1, -1).replace(/\//g, ".");
+    if (sig.startsWith("[")) return jniTypeToUser(sig);
+    if (sig in PRIM) return null;
+    return sig;
   }
   var NULL_HANDLE = ptr(0);
   var JObj = class _JObj {
@@ -190,6 +201,10 @@
           if (prop in target) {
             const v = target[prop];
             return typeof v === "function" ? v.bind(target) : v;
+          }
+          if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
+            const raw = jstr(N.arrayGetJson(target.$getHandle(), parseInt(prop, 10)));
+            return unwrapResult(raw, target._cls.slice(0, -2));
           }
           if (target._cls) {
             try {
@@ -223,12 +238,33 @@
         has(target, prop) {
           if (typeof prop !== "string") return prop in target;
           if (prop in target) return true;
+          if (/^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
+            try {
+              return parseInt(prop, 10) < target.length;
+            } catch (e) {
+              return false;
+            }
+          }
           if (!target._cls) return false;
           try {
             return resolveMember(target._cls, prop) !== null;
           } catch (e) {
             return false;
           }
+        },
+        set(target, prop, value) {
+          if (typeof prop === "string" && /^\d+$/.test(prop) && target._cls && target._cls.endsWith("[]")) {
+            const json = value instanceof _JObj ? JSON.stringify({ $h: value._h.toString() }) : JSON.stringify(value === void 0 ? null : value);
+            const ok = N.arraySetJson(
+              target.$getHandle(),
+              parseInt(prop, 10),
+              utf8(json)
+            );
+            if (!ok) throw new Error("cannot write array element " + prop);
+            return true;
+          }
+          target[prop] = value;
+          return true;
         }
       });
     }
@@ -237,6 +273,13 @@
     }
     isNull() {
       return this._h.isNull();
+    }
+    // Length of a Java array, or throws for a non-array wrapper.
+    get length() {
+      if (this._disposed) throw new Error("Wrapper is disposed");
+      const len = N.arrayLength(this.$getHandle());
+      if (len < 0) throw new Error("not a Java array: " + (this._cls || "unknown"));
+      return len;
     }
     $getHandle() {
       if (this._disposed) {
@@ -271,6 +314,39 @@
       if (!other || other._h === void 0 || other._h === null) return false;
       if (other._disposed) return false;
       return N.isSameObject(this._h, other._h) !== 0;
+    }
+    // frida: obj.$super.method(...) calls the superclass implementation
+    // non-virtually. Returns a method-dispatch facade bound to this instance
+    // whose methods resolve on the superclass.
+    get $super() {
+      if (this._disposed) throw new Error("Wrapper is disposed");
+      const self = this;
+      return new Proxy({}, {
+        get(_t, prop) {
+          if (typeof prop !== "string") return void 0;
+          const superName = superclassName(self._cls);
+          if (!superName) {
+            throw new Error((self._cls || "?") + " has no superclass");
+          }
+          const mg = getMethodGroup(findClassHandle(superName), superName, prop, false);
+          const fn = function() {
+            return mg.callNonVirtual.apply(mg, [self].concat(Array.prototype.slice.call(arguments)));
+          };
+          fn.overload = function() {
+            const ov = mg.overload.apply(mg, arguments);
+            return {
+              sig: ov._sig,
+              call: function() {
+                return ov.callNonVirtual.apply(
+                  ov,
+                  [self].concat(Array.prototype.slice.call(arguments))
+                );
+              }
+            };
+          };
+          return fn;
+        }
+      });
     }
     toJSON() {
       return { $h: this._h.toString() };
@@ -398,7 +474,7 @@
           if (!holder) throw new Error("Cannot access an instance field without an instance");
           v = jstr(N.getFieldJson(holder.$getHandle(), utf8(name), utf8(sig)));
         }
-        return unwrap(v, objectClassOf(sig));
+        return unwrapResult(v, sig);
       },
       set value(x) {
         const json = fieldValueJson(x, sig);
@@ -423,6 +499,27 @@
     if (v === null || v === void 0) return null;
     if (typeof v === "object" && v.$h) return new JObj(ptr(v.$h), className);
     return v;
+  }
+  var JavaException = class extends Error {
+    constructor(info) {
+      const cls = info && info.class || "java.lang.Throwable";
+      const msg = info && info.message || "";
+      super(msg || cls);
+      this.name = "JavaException";
+      this.javaClass = cls;
+      this.$h = info && info.$h ? new JObj(ptr(info.$h), cls) : null;
+    }
+    toString() {
+      return this.message || this.javaClass;
+    }
+  };
+  function unwrapResult(raw, sig) {
+    if (raw === null || raw === void 0) return null;
+    if (typeof raw !== "object" || !Object.prototype.hasOwnProperty.call(raw, "ok")) {
+      return unwrap(raw, objectClassOf(sig));
+    }
+    if (raw.ok !== true) throw new JavaException(raw.error);
+    return unwrap(raw.value, objectClassOf(sig));
   }
   function boxArgFor(v, jniType) {
     if (v === null || v === void 0) return "null";
@@ -546,7 +643,7 @@
         utf8(this._sig),
         utf8("[" + arr.join(",") + "]")
       ));
-      return unwrap(r, objectClassOf(sigRet(this._sig)));
+      return unwrapResult(r, sigRet(this._sig));
     }
     // --- instance call ---
     call(inst) {
@@ -562,7 +659,54 @@
         utf8(this._sig),
         utf8("[" + arr.join(",") + "]")
       ));
-      return unwrap(r, objectClassOf(sigRet(this._sig)));
+      return unwrapResult(r, sigRet(this._sig));
+    }
+    // --- non-virtual call (JNI CallNonvirtual*MethodA) ---
+    // Runs the implementation of `name+sig` as resolved on `clsName`, ignoring
+    // the receiver's actual class, so a subclass override is bypassed. This is
+    // the primitive behind both `obj.$super.m()` and an explicit super call.
+    _nonVirtual(clsName, inst, args) {
+      if (!clsName) {
+        throw new Error(this._clsName + ": no target class for a non-virtual " + this._name + " call");
+      }
+      const obj = inst instanceof JObj ? inst.$getHandle() : inst && inst._h ? inst._h : ptr(inst);
+      const types = sigArgs(this._sig);
+      if (args.length !== types.length)
+        throw new Error("nonVirtual arity: expected " + types.length);
+      const arr = args.map((a, i) => boxArgFor(a, types[i]));
+      const r = jstr(N.callSuperJson(
+        obj,
+        utf8(clsName),
+        utf8(this._name),
+        utf8(this._sig),
+        utf8("[" + arr.join(",") + "]")
+      ));
+      return unwrapResult(r, sigRet(this._sig));
+    }
+    // Non-virtual call against this overload's own defining class. Used by
+    // JObj.$super, which resolves the method group on the superclass and then
+    // calls this: a 3-level chain A->B->C must hit B's body from a C
+    // instance, not A's, so the class has to be passed in rather than
+    // re-derived here.
+    callNonVirtual(inst) {
+      return this._nonVirtual(
+        this._clsName,
+        inst,
+        Array.prototype.slice.call(arguments, 1)
+      );
+    }
+    // Non-virtual call on the superclass of this overload's holder
+    // (`Java.use('C').m.overload(...).callSuper(obj, ...)`).
+    callSuper(inst) {
+      const superName = superclassName(this._clsName);
+      if (!superName) {
+        throw new Error(this._clsName + " has no superclass to call " + this._name + " on (or it is java.lang.Object)");
+      }
+      return this._nonVirtual(
+        superName,
+        inst,
+        Array.prototype.slice.call(arguments, 1)
+      );
     }
     // --- constructor invoke ---
     invoke() {
@@ -576,7 +720,7 @@
         utf8(this._sig),
         utf8("[" + arr.join(",") + "]")
       ));
-      return unwrap(r, this._clsName);
+      return unwrapResult(r, this._clsName);
     }
     // --- call original (only valid inside a hooked implementation) ---
     callOriginal() {
@@ -594,7 +738,7 @@
       }
       ctx.calledOriginal = true;
       const r = jstr(N.callOrigJson(ctx.hookId, ctx.argsPtr));
-      return unwrap(r, objectClassOf(sigRet(this._sig)));
+      return unwrapResult(r, sigRet(this._sig));
     }
     // --- hook implementation (getter returns the installed fn or null) ---
     get implementation() {
@@ -777,6 +921,22 @@
       const ov = this._pick(args);
       return ov.call.apply(ov, [inst].concat(args));
     }
+    // Non-virtual (superclass) dispatch: used by JObj.$super.
+    callSuper() {
+      const args = Array.prototype.slice.call(arguments);
+      const inst = args.shift();
+      const ov = this._pick(args);
+      return ov.callSuper.apply(ov, [inst].concat(args));
+    }
+    // Non-virtual dispatch against this group's own class: JObj.$super
+    // resolves the group on the superclass, so no further derivation is
+    // wanted (otherwise a 3-level chain would skip a generation).
+    callNonVirtual() {
+      const args = Array.prototype.slice.call(arguments);
+      const inst = args.shift();
+      const ov = this._pick(args);
+      return ov.callNonVirtual.apply(ov, [inst].concat(args));
+    }
     invoke() {
       const args = Array.prototype.slice.call(arguments);
       const ov = this._pick(args);
@@ -929,7 +1089,8 @@
       return new JObj(ptr(handle), className);
     },
     // Java.array("java.lang.String", [...]) -> tracked JObj tagged
-    // "java.lang.String[]" so type-dispatch matches array parameters.
+    // "java.lang.String[]" so type-dispatch matches array parameters and the
+    // wrapper is indexable (arr[i], arr.length, arr[i] = x).
     array(type, elements) {
       const json = JSON.stringify((elements || []).map(function(e) {
         if (e instanceof JObj) return { $h: e._h.toString() };

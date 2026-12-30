@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <mutex>
 
 #include "frida-gumjs.h"
 
@@ -325,6 +326,7 @@ JB_EXPORT jobject jb_newGlobalRef(jobject h) {
     if (!h) return nullptr;
     return JB_newGlobal(h);
 }
+
 
 // ---- methodsJson(dotName) â†’ JSON array of {name, sig, ret, static} ----
 // Walks superclasses and interfaces breadth-first (own class first) so
@@ -982,30 +984,134 @@ static void unbox_jvalues(JNIEnv *env, const std::vector<char> &types,
 // Serialize a returned jobject into a dynamic JSON string: String -> fully
 // escaped RFC 8259 JSON string (arbitrary length), other objects -> {"$h"}
 // tracked global, null/exception -> "null".
-static std::string jobj_result(JNIEnv *env, jobject r) {
-    if (env->ExceptionCheck()) {
-        jobject exc = env->ExceptionOccurred();
-        env->ExceptionClear();
-        char en[128] = "?";
-        if (exc) {
-            jclass ec = env->GetObjectClass(exc);
-            jmethodID gn = ec ? env->GetMethodID(ec, "getName", "()Ljava/lang/String;") : nullptr;
-            if (gn) {
-                jstring jn = (jstring)env->CallObjectMethod(exc, gn);
-                if (!env->ExceptionCheck() && jn) {
-                    const char *s = env->GetStringUTFChars(jn, nullptr);
-                    snprintf(en, sizeof(en), "%s", s ? s : "?");
-                    if (s) env->ReleaseStringUTFChars(jn, s);
-                }
-                if (jn) env->DeleteLocalRef(jn);
-                env->ExceptionClear();
+// =====================================================================
+// Java exception surfacing
+// =====================================================================
+//
+// Every call entry point used to collapse a pending Java exception into the
+// string "null", which is indistinguishable from a method that legitimately
+// returned null. The bridge could not tell "it threw" from "it returned
+// null", so on-device debugging was guesswork and a hook could not re-throw.
+//
+// These helpers produce an error envelope instead:
+//   {"$err": {"class": "...", "message": "...", "$h": "0x<global>"}}
+// where $h is a tracked global ref to the Throwable (so JS can inspect it or
+// pass it back into Java) and class/message come from toString(), truncated to
+// a sane length. bridge.js turns this into a JS Error with .$h attached.
+
+// Take the pending exception (if any) and describe it as a JSON object body.
+// Returns an empty string when no exception is pending. Consumes the exception.
+static std::string exception_envelope(JNIEnv *env) {
+    if (!env || !env->ExceptionCheck()) return std::string();
+
+    jthrowable th = env->ExceptionOccurred();
+    env->ExceptionClear();
+    if (!th) return std::string();
+
+    std::string cls = "java.lang.Throwable";
+    std::string msg;
+    jobject global = nullptr;
+
+    // Localized/plain message via Throwable.getMessage(). Using toString()
+    // here would prefix the class name, so a script doing
+    // `err.javaClass + ': ' + err.message` would duplicate it.
+    {
+        jclass thCls = env->FindClass("java/lang/Throwable");
+        jmethodID getMsg = thCls ? env->GetMethodID(thCls, "getMessage",
+                              "()Ljava/lang/String;") : nullptr;
+        jstring js = getMsg ? (jstring)env->CallObjectMethod(th, getMsg) : nullptr;
+        if (env->ExceptionCheck()) { env->ExceptionClear(); js = nullptr; }
+        if (js) {
+            const char *s = env->GetStringUTFChars(js, nullptr);
+            if (s) {
+                msg.assign(s);
+                env->ReleaseStringUTFChars(js, s);
             }
-            if (ec) env->DeleteLocalRef(ec);
-            env->DeleteLocalRef(exc);
+            env->DeleteLocalRef(js);
         }
-        flog("jobj_result: EXCEPTION %s\n", en);
-        return "null";
+        if (thCls) env->DeleteLocalRef(thCls);
     }
+
+    // Simple class name via Throwable.getClass().getName().
+    {
+        jclass thCls = env->FindClass("java/lang/Throwable");
+        jmethodID getClass = thCls ? env->GetMethodID(thCls, "getClass",
+                                "()Ljava/lang/Class;") : nullptr;
+        jobject c = getClass ? env->CallObjectMethod(th, getClass) : nullptr;
+        if (env->ExceptionCheck()) { env->ExceptionClear(); c = nullptr; }
+        if (c) {
+            jclass clsCls = env->FindClass("java/lang/Class");
+            jmethodID getName = clsCls ? env->GetMethodID(clsCls, "getName",
+                                    "()Ljava/lang/String;") : nullptr;
+            jstring js = getName ? (jstring)env->CallObjectMethod(c, getName) : nullptr;
+            if (!env->ExceptionCheck() && js) {
+                const char *s = env->GetStringUTFChars(js, nullptr);
+                if (s) {
+                    cls.assign(s);
+                    env->ReleaseStringUTFChars(js, s);
+                }
+                env->DeleteLocalRef(js);
+            }
+            env->ExceptionClear();
+            if (clsCls) env->DeleteLocalRef(clsCls);
+            env->DeleteLocalRef(c);
+        }
+        if (thCls) env->DeleteLocalRef(thCls);
+    }
+
+    // Keep the Throwable alive for JS (inspect it, or re-throw it later).
+    // Routed through JB_newGlobal so it is tracked: a script can then call
+    // `err.$h.$dispose()` (jb_release) without the tracking list going stale.
+    if (th) global = JB_newGlobal(th);
+
+    // Bound the message so a pathological toString() cannot blow up the wire.
+    const size_t kMaxMsg = 1024;
+    if (msg.size() > kMaxMsg) {
+        msg.resize(kMaxMsg);
+        msg += "...";
+    }
+
+    std::string out = "{\"class\":";
+    out += fkiab::json_escape_string(cls.c_str());
+    out += ",\"message\":";
+    out += fkiab::json_escape_string(msg.c_str());
+    out += ",\"$h\":";
+    if (global) {
+        char hbuf[48];
+        snprintf(hbuf, sizeof(hbuf), "\"0x%p\"", (void *)global);
+        out += hbuf;
+    } else {
+        out += "null";
+    }
+    out += "}";
+
+    env->DeleteLocalRef(th);
+    return out;
+}
+
+// Wrap a successfully-produced value (raw JSON text) in the result envelope,
+// or produce the error envelope if an exception was pending. `env` is cleared
+// either way.
+static std::string result_or_exception(JNIEnv *env, const std::string &value) {
+    std::string err = exception_envelope(env);
+    if (!err.empty()) {
+        std::string out = "{\"ok\":false,\"error\":";
+        out += err;
+        out += "}";
+        return out;
+    }
+    std::string out = "{\"ok\":true,\"value\":";
+    out += value.empty() ? "null" : value;
+    out += "}";
+    return out;
+}
+
+static std::string jobj_result(JNIEnv *env, jobject r) {
+    // Do NOT clear a pending exception here: the caller wraps the result with
+    // result_or_exception(), which needs the throwable still pending to build
+    // the error envelope. Returning "null" keeps the old "no value" shape for
+    // the success path.
+    if (env->ExceptionCheck()) return "null";
     if (!r) return "null";
     jclass strCls = env->FindClass("java/lang/String");
     std::string out = "null";
@@ -1107,13 +1213,12 @@ JB_EXPORT char *jb_callStaticJson(jclass cls, const char *name, const char *sig,
                 }
                 default: result = "null"; break;
             }
-            if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
         }
     }
 
     env->PopLocalFrame(nullptr);
     flog("callStaticJson: returning len=%zu\n", result.size());
-    return dup_cstr(result.c_str());
+    return dup_cstr(result_or_exception(env, result).c_str());
 }
 
 JB_EXPORT char *jb_callVirtualJson(jobject obj, const char *name, const char *sig,
@@ -1168,13 +1273,12 @@ JB_EXPORT char *jb_callVirtualJson(jobject obj, const char *name, const char *si
                 }
                 default: break;
             }
-            if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
         }
         if (cls) env->DeleteLocalRef(cls);
     }
 
     env->PopLocalFrame(nullptr);
-    return dup_cstr(result.c_str());
+    return dup_cstr(result_or_exception(env, result).c_str());
 }
 
 JB_EXPORT char *jb_newObjectJson(jclass cls, const char *sig, const char *argsJson) {
@@ -1224,7 +1328,7 @@ JB_EXPORT char *jb_newObjectJson(jclass cls, const char *sig, const char *argsJs
     }
 
     env->PopLocalFrame(nullptr);
-    return dup_cstr(result.c_str());
+    return dup_cstr(result_or_exception(env, result).c_str());
 }
 
 // ---- Field JSON access ----
@@ -1253,9 +1357,9 @@ JB_EXPORT char *jb_getFieldJson(jobject obj, const char *name, const char *sig) 
             break;
         }
     }
-    if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
+    // A pending exception is left pending for result_or_exception() below.
     env->DeleteLocalRef(cls);
-    return dup_cstr(result.c_str());
+    return dup_cstr(result_or_exception(env, result).c_str());
 }
 
 JB_EXPORT bool jb_setFieldJson(jobject obj, const char *name, const char *sig,
@@ -1312,8 +1416,8 @@ JB_EXPORT char *jb_getStaticFieldJson(jclass cls, const char *name, const char *
             break;
         }
     }
-    if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
-    return dup_cstr(result.c_str());
+    // A pending exception is left pending for result_or_exception() below.
+    return dup_cstr(result_or_exception(env, result).c_str());
 }
 
 JB_EXPORT bool jb_setStaticFieldJson(jclass cls, const char *name, const char *sig,
@@ -1344,6 +1448,295 @@ JB_EXPORT bool jb_setStaticFieldJson(jclass cls, const char *name, const char *s
     return true;
 }
 
+// ---- Array element access ------------------------------------------------
+//
+// Java.array() produced a handle you could pass as an argument but not index.
+// These three make it behave like an array: length, read, write.
+//
+// The component type is never restated by the caller. `Class.getName()` on an
+// array yields the JNI-ish descriptor ("[I", "[Ljava.lang.String;"), and its
+// second character is exactly the type code the JNI region calls need. That
+// one reflective call is cached per array class, because indexing inside a
+// loop would otherwise pay FindClass + GetMethodID on every element.
+
+namespace {
+
+struct ArrayClassInfo {
+    char component = 0;   // 'I', 'Z', 'L', '[' ... ; 0 when not an array
+    bool isArray = false;
+};
+
+// Cache keyed by a global ref to the array class, matched with IsSameObject
+// rather than pointer equality: ART may hand out a different global-ref value
+// for the same class on each NewGlobalRef, so a pointer-keyed map would never
+// hit. The number of distinct array classes a process uses is small and
+// bounded by the app's own types, so a linear scan is effectively free and the
+// entries live for the process lifetime.
+struct ArrayClassEntry {
+    jclass gcls;
+    ArrayClassInfo info;
+};
+
+std::mutex g_array_cls_mutex;
+std::vector<ArrayClassEntry> g_array_cls_cache;
+
+// Resolve (and cache) the component type code for `arr`'s class. Returns
+// isArray=false for anything that is not an array. Never leaves an exception
+// pending.
+ArrayClassInfo array_class_info(JNIEnv *env, jobject arr) {
+    ArrayClassInfo info;
+    jclass cls = env->GetObjectClass(arr);
+    if (!cls) { env->ExceptionClear(); return info; }
+
+    {
+        std::lock_guard<std::mutex> lock(g_array_cls_mutex);
+        for (const auto &e : g_array_cls_cache) {
+            if (env->IsSameObject(e.gcls, cls)) {
+                info = e.info;
+                env->DeleteLocalRef(cls);
+                return info;
+            }
+        }
+    }
+
+    // Class.getName() only; no isArray() probe needed. A non-array class name
+    // never starts with '[', which is the same test the JVM uses.
+    jclass classCls = env->FindClass("java/lang/Class");
+    jmethodID getName = classCls ? env->GetMethodID(classCls, "getName",
+                              "()Ljava/lang/String;") : nullptr;
+    jstring js = getName ? (jstring)env->CallObjectMethod(cls, getName) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); js = nullptr; }
+    if (js) {
+        const char *s = env->GetStringUTFChars(js, nullptr);
+        if (s) {
+            if (s[0] == '[' && s[1] != '\0') {
+                info.isArray = true;
+                info.component = s[1];
+            }
+            env->ReleaseStringUTFChars(js, s);
+        }
+        env->DeleteLocalRef(js);
+    }
+    if (classCls) env->DeleteLocalRef(classCls);
+
+    if (info.isArray) {
+        jclass key = (jclass)JB_newGlobal(cls);
+        if (key) {
+            std::lock_guard<std::mutex> lock(g_array_cls_mutex);
+            g_array_cls_cache.push_back({key, info});
+        }
+    }
+    env->DeleteLocalRef(cls);
+    return info;
+}
+
+// One element as JSON. `t` is the component code from array_class_info.
+std::string array_element_json(JNIEnv *env, jobject arr, jint idx, char t) {
+    char num[64];
+    switch (t) {
+        case 'I': { jint v = 0; env->GetIntArrayRegion((jintArray)arr, idx, 1, &v);
+                    snprintf(num, sizeof(num), "%d", (int)v); return num; }
+        case 'Z': { jboolean v = 0; env->GetBooleanArrayRegion((jbooleanArray)arr, idx, 1, &v);
+                    return v ? "true" : "false"; }
+        case 'B': { jbyte v = 0; env->GetByteArrayRegion((jbyteArray)arr, idx, 1, &v);
+                    snprintf(num, sizeof(num), "%d", (int)v); return num; }
+        case 'S': { jshort v = 0; env->GetShortArrayRegion((jshortArray)arr, idx, 1, &v);
+                    snprintf(num, sizeof(num), "%d", (int)v); return num; }
+        case 'C': { jchar v = 0; env->GetCharArrayRegion((jcharArray)arr, idx, 1, &v);
+                    snprintf(num, sizeof(num), "%d", (int)v); return num; }
+        case 'J': { jlong v = 0; env->GetLongArrayRegion((jlongArray)arr, idx, 1, &v);
+                    snprintf(num, sizeof(num), "%lld", (long long)v); return num; }
+        case 'F': { jfloat v = 0; env->GetFloatArrayRegion((jfloatArray)arr, idx, 1, &v);
+                    return fkiab::json_number_double((double)v); }
+        case 'D': { jdouble v = 0; env->GetDoubleArrayRegion((jdoubleArray)arr, idx, 1, &v);
+                    return fkiab::json_number_double(v); }
+        default: {
+            jobject v = env->GetObjectArrayElement((jobjectArray)arr, idx);
+            std::string out = jobj_result(env, v);
+            if (v) env->DeleteLocalRef(v);
+            return out;
+        }
+    }
+}
+
+// JSON -> one array element. `createdOut` receives a tracked global ref that
+// json_to_boxed minted for an object element, or nullptr when the element came
+// from an existing JS handle (which stays JS-owned). The caller releases it
+// after the store, since the array holds its own reference.
+bool set_array_element(JNIEnv *env, jobject arr, jint idx, char t,
+                      JsonNode *root, jobject *createdOut) {
+    *createdOut = nullptr;
+    switch (t) {
+        case 'I': { jint v = (jint)json_node_get_double(root);
+                    env->SetIntArrayRegion((jintArray)arr, idx, 1, &v); return true; }
+        case 'Z': { jboolean v = json_node_get_boolean(root) ? JNI_TRUE : JNI_FALSE;
+                    env->SetBooleanArrayRegion((jbooleanArray)arr, idx, 1, &v); return true; }
+        case 'B': { jbyte v = (jbyte)json_node_get_double(root);
+                    env->SetByteArrayRegion((jbyteArray)arr, idx, 1, &v); return true; }
+        case 'S': { jshort v = (jshort)json_node_get_double(root);
+                    env->SetShortArrayRegion((jshortArray)arr, idx, 1, &v); return true; }
+        case 'C': { jchar v = (jchar)json_node_get_double(root);
+                    env->SetCharArrayRegion((jcharArray)arr, idx, 1, &v); return true; }
+        case 'J': { jlong v = (jlong)json_node_get_double(root);
+                    env->SetLongArrayRegion((jlongArray)arr, idx, 1, &v); return true; }
+        case 'F': { jfloat v = (jfloat)json_node_get_double(root);
+                    env->SetFloatArrayRegion((jfloatArray)arr, idx, 1, &v); return true; }
+        case 'D': { jdouble v = json_node_get_double(root);
+                    env->SetDoubleArrayRegion((jdoubleArray)arr, idx, 1, &v); return true; }
+        default: {
+            bool created = false;
+            jobject v = json_to_boxed(root, 'L', env, &created);
+            if (created) *createdOut = v;
+            env->SetObjectArrayElement((jobjectArray)arr, idx, v);
+            return true;
+        }
+    }
+}
+
+std::string array_index_error(int idx, int length) {
+    std::string out = "{\"ok\":false,\"error\":{\"class\":";
+    out += fkiab::json_escape_string("java.lang.ArrayIndexOutOfBoundsException");
+    out += ",\"message\":";
+    char m[96];
+    snprintf(m, sizeof(m), "index %d out of bounds for length %d", idx, length);
+    out += fkiab::json_escape_string(m);
+    out += ",\"$h\":null}}";
+    return out;
+}
+
+}  // namespace
+
+// Returns the array length, or -1 when `arr` is null or not an array.
+JB_EXPORT jint jb_arrayLength(jobject arr) {
+    JNIEnv *env = jenv();
+    if (!env || !arr) return -1;
+    ArrayClassInfo info = array_class_info(env, arr);
+    if (!info.isArray) return -1;
+    jsize n = env->GetArrayLength((jarray)arr);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return -1; }
+    return n;
+}
+
+// Read element `idx` as the result envelope. Primitive components come back as
+// JSON numbers/booleans, object components as {"$h"}.
+JB_EXPORT char *jb_arrayGetJson(jobject arr, jint idx) {
+    JNIEnv *env = jenv();
+    if (!env || !arr) return dup_cstr("null");
+    ArrayClassInfo info = array_class_info(env, arr);
+    if (!info.isArray) return dup_cstr(array_index_error(idx, 0).c_str());
+    const jsize n = env->GetArrayLength((jarray)arr);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return dup_cstr("null"); }
+    if (idx < 0 || idx >= n) return dup_cstr(array_index_error(idx, (int)n).c_str());
+
+    std::string value = array_element_json(env, arr, idx, info.component);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); value = "null"; }
+    return dup_cstr(result_or_exception(env, value).c_str());
+}
+
+// Write element `idx` from JSON. Returns 1 on success, 0 on failure (bounds,
+// parse error, or a component-type mismatch, which is cleared).
+JB_EXPORT jint jb_arraySetJson(jobject arr, jint idx, const char *json) {
+    JNIEnv *env = jenv();
+    if (!env || !arr || idx < 0 || !json) return 0;
+    ArrayClassInfo info = array_class_info(env, arr);
+    if (!info.isArray) return 0;
+    const jsize n = env->GetArrayLength((jarray)arr);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return 0; }
+    if (idx >= n) return 0;
+
+    JsonParser *p = json_parser_new();
+    if (!json_parser_load_from_data(p, json, -1, nullptr)) { g_object_unref(p); return 0; }
+    JsonNode *root = json_parser_get_root(p);
+    if (!json_node_is_null(root)) {
+        jobject created = nullptr;
+        set_array_element(env, arr, idx, info.component, root, &created);
+        // json_to_boxed minted a tracked global ref only so it could be stored;
+        // the array now holds its own reference, so release ours.
+        if (created) JB_deleteGlobal(created);
+    }
+    g_object_unref(p);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return 0; }
+    return 1;
+}
+
+// ---- Non-virtual (superclass) call --------------------------------------
+//
+// $super needs to invoke the superclass implementation of a method on a given
+// instance, which JNI exposes as CallNonvirtual<Type>MethodA with the
+// superclass jclass. JB_callNonVirtual exists but takes varargs, so it cannot
+// be driven from JSON. This export mirrors jb_callVirtualJson but resolves the
+// method on `dotName`'s superclass.
+JB_EXPORT char *jb_callSuperJson(jobject obj, const char *dotName,
+                                 const char *name, const char *sig,
+                                 const char *argsJson) {
+    JNIEnv *env = jenv();
+    if (!env || !obj || !dotName || !name || !sig) return dup_cstr("null");
+
+    std::vector<char> types;
+    char rt = 0;
+    if (!sig_arg_types(sig, types, &rt)) {
+        flog("callSuperJson: invalid sig %s\n", sig);
+        return dup_cstr("null");
+    }
+
+    jclass cls = JB_findClass(dotName);
+    if (!cls) return dup_cstr("null");
+
+    if (env->PushLocalFrame(64 + (jint)types.size() * 2) != 0) return dup_cstr("null");
+
+    std::string result = "null";
+    {
+        ParsedArgs parsed;
+        if (!parse_args_array(argsJson, types, env, parsed)) {
+            env->PopLocalFrame(nullptr);
+            return dup_cstr("null");
+        }
+        std::vector<jobject> locals;
+        std::vector<jvalue> jv;
+        unbox_jvalues(env, types, parsed, locals, jv);
+
+        jmethodID mid = env->GetMethodID(cls, name, sig);
+        if (!mid) env->ExceptionClear();
+        if (!mid) {
+            // A $super call that resolves to nothing is a script bug, not a
+            // legitimate null result: report it instead of returning null.
+            std::string out = "{\"ok\":false,\"error\":{\"class\":";
+            out += fkiab::json_escape_string("java.lang.NoSuchMethodError");
+            out += ",\"message\":";
+            std::string msg = std::string(name) + sig + " not found on " + dotName;
+            out += fkiab::json_escape_string(msg.c_str());
+            out += ",\"$h\":null}}";
+            env->PopLocalFrame(nullptr);
+            return dup_cstr(out.c_str());
+        }
+        {
+            const jvalue *jvp = jv.empty() ? nullptr : jv.data();
+            char num[64];
+            switch (rt) {
+                case 'V': env->CallNonvirtualVoidMethodA(obj, cls, mid, jvp); result = "null"; break;
+                case 'Z': result = env->CallNonvirtualBooleanMethodA(obj, cls, mid, jvp) ? "true" : "false"; break;
+                case 'B': snprintf(num, sizeof(num), "%d", (int)env->CallNonvirtualByteMethodA(obj, cls, mid, jvp)); result = num; break;
+                case 'C': snprintf(num, sizeof(num), "%d", (int)env->CallNonvirtualCharMethodA(obj, cls, mid, jvp)); result = num; break;
+                case 'S': snprintf(num, sizeof(num), "%d", (int)env->CallNonvirtualShortMethodA(obj, cls, mid, jvp)); result = num; break;
+                case 'I': snprintf(num, sizeof(num), "%d", (int)env->CallNonvirtualIntMethodA(obj, cls, mid, jvp)); result = num; break;
+                case 'J': snprintf(num, sizeof(num), "%lld", (long long)env->CallNonvirtualLongMethodA(obj, cls, mid, jvp)); result = num; break;
+                case 'F': result = fkiab::json_number_double((double)env->CallNonvirtualFloatMethodA(obj, cls, mid, jvp)); break;
+                case 'D': result = fkiab::json_number_double(env->CallNonvirtualDoubleMethodA(obj, cls, mid, jvp)); break;
+                case 'L': case '[': {
+                    jobject r = env->CallNonvirtualObjectMethodA(obj, cls, mid, jvp);
+                    result = jobj_result(env, r);
+                    if (r) env->DeleteLocalRef(r);
+                    break;
+                }
+                default: break;
+            }
+        }
+    }
+
+    env->PopLocalFrame(nullptr);
+    return dup_cstr(result_or_exception(env, result).c_str());
+}
+
 // Address table for the QJS payload. Zygisk's special loader does not
 // register libfkiab.so in the linker's module list, so
 // Process.enumerateModules / Module.getGlobalExportByName cannot find
@@ -1363,7 +1756,9 @@ JB_EXPORT const char *jb_exportsJson(void) {
             "\"getStaticFieldJson\":\"%p\",\"setStaticFieldJson\":\"%p\","
             "\"newArrayJson\":\"%p\","
             "\"release\":\"%p\",\"sigOf\":\"%p\","
-            "\"isSameObject\":\"%p\",\"newGlobalRef\":\"%p\",\"superclassName\":\"%p\"}",
+            "\"isSameObject\":\"%p\",\"newGlobalRef\":\"%p\",\"superclassName\":\"%p\","
+            "\"arrayLength\":\"%p\",\"arrayGetJson\":\"%p\",\"arraySetJson\":\"%p\","
+            "\"callSuperJson\":\"%p\"}",
             (void *)jb_freeStr, (void *)jb_findClass, (void *)jb_methodsJson,
             (void *)jb_fieldsJson, (void *)jb_hookMethodJs, (void *)jb_hookConstructorJs,
             (void *)jb_unhook, (void *)jb_argsToJson, (void *)jb_setArgJson,
@@ -1374,7 +1769,9 @@ JB_EXPORT const char *jb_exportsJson(void) {
             (void *)jb_newArrayJson,
             (void *)jb_release, (void *)jb_sigOf,
             (void *)jb_isSameObject, (void *)jb_newGlobalRef,
-            (void *)jb_superclassName);
+            (void *)jb_superclassName,
+            (void *)jb_arrayLength, (void *)jb_arrayGetJson, (void *)jb_arraySetJson,
+            (void *)jb_callSuperJson);
         init = true;
     }
     return buf;
