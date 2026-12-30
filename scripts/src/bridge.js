@@ -30,6 +30,8 @@ function exp(name) {
             jb_setStaticFieldJson: 'setStaticFieldJson',
             jb_newArrayJson: 'newArrayJson',
             jb_release: 'release', jb_sigOf: 'sigOf',
+            jb_isSameObject: 'isSameObject', jb_newGlobalRef: 'newGlobalRef',
+            jb_superclassName: 'superclassName',
         };
         const k = map[name];
         if (k && __JB_ADDR[k]) return ptr(__JB_ADDR[k]);
@@ -54,8 +56,7 @@ const N = {
     freeStr:    new NativeFunction(exp('jb_freeStr'), 'void', ['pointer']),
     findClass:  new NativeFunction(exp('jb_findClass'), 'pointer', ['pointer']),
     methodsJson:new NativeFunction(exp('jb_methodsJson'), 'pointer', ['pointer']),
-    fieldsJson: new NativeFunction(exp('jb_fieldsJson'), 'pointer', ['pointer']),
-    hookMethod: new NativeFunction(exp('jb_hookMethodJs'), 'int', ['pointer','pointer','pointer','pointer']),
+    fieldsJson: new NativeFunction(exp('jb_fieldsJson'), 'pointer', ['pointer']),    hookMethod: new NativeFunction(exp('jb_hookMethodJs'), 'int', ['pointer','pointer','pointer','pointer']),
     hookCtor:   new NativeFunction(exp('jb_hookConstructorJs'), 'int', ['pointer','pointer','pointer']),
     unhook:     new NativeFunction(exp('jb_unhook'), 'int', ['int']),
     argsToJson: new NativeFunction(exp('jb_argsToJson'), 'pointer', ['int','pointer']),
@@ -71,7 +72,23 @@ const N = {
     setStaticFieldJson: new NativeFunction(exp('jb_setStaticFieldJson'), 'int', ['pointer','pointer','pointer','pointer']),
     newArrayJson: new NativeFunction(exp('jb_newArrayJson'), 'pointer', ['pointer','pointer']),
     release:    new NativeFunction(exp('jb_release'), 'void', ['pointer']),
+    isSameObject: new NativeFunction(exp('jb_isSameObject'), 'int', ['pointer','pointer']),
+    newGlobalRef: new NativeFunction(exp('jb_newGlobalRef'), 'pointer', ['pointer']),
+    superclassName: new NativeFunction(exp('jb_superclassName'), 'pointer', ['pointer']),
 };
+
+// Negative returns from the native hook installers (see java_bridge.cpp).
+const HOOK_ERRORS = {
+    '-1': 'method not found or invalid argument',
+    '-2': 'hook runtime not ready',
+    '-3': 'hook slot table full (256 slots in use)',
+    '-4': 'hooker callback method missing',
+    '-5': 'hooker allocation failed',
+    '-6': 'LSPlant hook failed',
+};
+function hookErrorText(code) {
+    return HOOK_ERRORS[String(code)] || ('code ' + code);
+}
 
 function utf8(s) { return Memory.allocUtf8String(String(s)); }
 function takeStr(p) {
@@ -92,17 +109,49 @@ function toSig(t) {
     if (t.endsWith('[]')) return '[' + toSig(t.slice(0, -2));
     return 'L' + t.replace(/\./g, '/') + ';';
 }
-function sigArgs(sig) {
+// Describe a signature (or whatever the caller passed) for an error message.
+function sigLabel(sig) {
+    if (typeof sig === 'string') return '"' + sig + '"';
+    if (sig === null) return 'null';
+    if (sig === undefined) return 'undefined';
+    try { return typeof sig + ': ' + String(sig); } catch (e) { return typeof sig; }
+}
+// Split a JNI method signature into its parameter type descriptors.
+// Every scan stays inside the string, so a truncated or malformed signature
+// throws a descriptive Error instead of looping forever:
+//   '([[I[[[Ljava/lang/String;J)V' -> ['[[I', '[[[Ljava/lang/String;', 'J']
+export function sigArgs(sig) {
+    if (typeof sig !== 'string' || sig.charAt(0) !== '(') {
+        throw new Error('invalid JNI signature (expected "(<args>)<ret>"): ' + sigLabel(sig));
+    }
+    const n = sig.length;
     const out = [];
     let i = 1;
-    while (sig[i] !== ')') {
-        let start = i;
-        if (sig[i] === '[') i++;
-        if (sig[i] === 'L') { while (sig[i] !== ';') i++; i++; }
-        else i++;
+    for (;;) {
+        if (i >= n) {
+            throw new Error('invalid JNI signature (missing closing ")"): ' + sigLabel(sig));
+        }
+        if (sig.charAt(i) === ')') return out;
+        const start = i;
+        while (i < n && sig.charAt(i) === '[') i++;
+        if (i >= n) {
+            throw new Error('invalid JNI signature (truncated array type): ' + sigLabel(sig));
+        }
+        const c = sig.charAt(i);
+        if (c === 'L') {
+            let j = i + 1;
+            while (j < n && sig.charAt(j) !== ';' && sig.charAt(j) !== ')') j++;
+            if (j >= n || sig.charAt(j) === ')') {
+                throw new Error('invalid JNI signature (unterminated object type): ' + sigLabel(sig));
+            }
+            i = j + 1;
+        } else if (c === ')') {
+            throw new Error('invalid JNI signature (array without component type): ' + sigLabel(sig));
+        } else {
+            i++;
+        }
         out.push(sig.slice(start, i));
     }
-    return out;
 }
 function sigRet(sig) { return sig.slice(sig.lastIndexOf(')') + 1); }
 function jniTypeToUser(t) {
@@ -110,6 +159,12 @@ function jniTypeToUser(t) {
     if (t.startsWith('[')) return jniTypeToUser(t.slice(1)) + '[]';
     if (t.startsWith('L') && t.endsWith(';')) return t.slice(1, -1).replace(/\//g, '.');
     return t;
+}
+// Class tag for a JObj created from a value of JNI type `sig`: object and
+// array types get their class name, primitives get null.
+function objectClassOf(sig) {
+    if (!sig) return null;
+    return (sig.startsWith('L') || sig.startsWith('[')) ? jniTypeToUser(sig) : null;
 }
 
 // ---- JObj wrapper ----
@@ -119,12 +174,16 @@ class JObj {
     constructor(handle, className) {
         this._h = handle;
         this._cls = className || null;
+        this._disposed = false;
+        this._wb = null;
         const self = this;
-        Script.bindWeak(this, function () {
-            if (!self._h.isNull()) N.release(self._h);
+        const wb = Script.bindWeak(this, function () {
+            if (!self._disposed && !self._h.isNull()) N.release(self._h);
         });
-        // Instance-method forwarding (frida-java-bridge style): returned
-        // objects are proxies so `results.size()` / `md.getClassName()` work.
+        this._wb = (typeof wb === 'number') ? wb : null;
+        // Instance-method / field forwarding (frida-java-bridge style):
+        // returned objects are proxies so `results.size()`, `md.getClassName()`
+        // and `obj.field.value` work.
         return new Proxy(this, {
             get(target, prop) {
                 if (typeof prop !== 'string') return target[prop];
@@ -135,32 +194,73 @@ class JObj {
                 }
                 if (target._cls) {
                     try {
-                        const m = makeInstMethod(target, prop);
-                        if (m) return m;
+                        const member = resolveMember(target._cls, prop);
+                        if (member !== null) {
+                            if (member.kind === 'field') {
+                                if (member.static) {
+                                    return makeFieldAccessor(null, findClassHandle(target._cls),
+                                        member.name, member.sig, true);
+                                }
+                                return makeFieldAccessor(target, null,
+                                    member.name, member.sig, false);
+                            }
+                            return makeInstMethod(target, member.name);
+                        }
                     } catch (e) { /* not resolvable */ }
                 }
                 return undefined;
+            },
+            has(target, prop) {
+                if (typeof prop !== 'string') return prop in target;
+                if (prop in target) return true;
+                if (!target._cls) return false;
+                try { return resolveMember(target._cls, prop) !== null; } catch (e) { return false; }
             },
         });
     }
     get handle() { return this._h; }
     isNull() { return this._h.isNull(); }
+    $getHandle() {
+        if (this._disposed) {
+            throw new Error('Wrapper is disposed; call Java.retain() before keeping it out of a hook');
+        }
+        return this._h;
+    }
+    // Eagerly drop this wrapper's global ref (frida: $dispose()).
+    $dispose() {
+        if (this._disposed) return;
+        this._disposed = true;
+        if (this._wb !== null && typeof Script.unbindWeak === 'function') {
+            try { Script.unbindWeak(this._wb); } catch (e) { /* already unbound */ }
+        }
+        this._wb = null;
+        if (!this._h.isNull()) {
+            N.release(this._h);
+            this._h = NULL_HANDLE;
+        }
+    }
+    // Shallow copy that owns its own global ref (frida: $clone / Java.retain).
+    $clone() {
+        const g = N.newGlobalRef(this.$getHandle());
+        if (!g || g.isNull()) throw new Error('retain failed: NewGlobalRef returned null');
+        return new JObj(ptr(g), this._cls);
+    }
+    $isSameObject(other) {
+        if (this._disposed) return false;
+        if (!other || other._h === undefined || other._h === null) return false;
+        if (other._disposed) return false;
+        return N.isSameObject(this._h, other._h) !== 0;
+    }
     toJSON() { return { $h: this._h.toString() }; }
     toString() { return this._cls ? (this._cls + '@' + this._h) : ('obj@' + this._h); }
 }
 
 // Callable method group bound to a JObj instance: `jobj.method(args)` and
-// `jobj.method.overload(...)(args)`. Returns undefined if the wrapped class
-// does not declare/inherit a method with that name.
+// `jobj.method.overload(...)(args)`. The member was already resolved by the
+// caller (JObj proxy `get`); `name` is the Java-declared method name.
 function makeInstMethod(jobj, name) {
     const clsName = jobj._cls;
-    const methods = loadMethods(clsName);
-    let found = false;
-    for (const m of methods) {
-        if (m.name === name) { found = true; break; }
-    }
-    if (!found) return undefined;
-    const mg = new MethodGroup(findClassHandle(clsName), clsName, name, false);
+    const mg = getMethodGroup(findClassHandle(clsName), clsName, name, false);
     const fn = function () {
         const args = Array.prototype.slice.call(arguments);
         return mg.call.apply(mg, [jobj].concat(args));
@@ -176,16 +276,131 @@ function makeInstMethod(jobj, name) {
             callOriginal: function () {
                 return ov.callOriginal.apply(ov, arguments);
             },
+            unhook: function () { return ov.unhook(); },
             get implementation() { return ov.implementation; },
             set implementation(f) { ov.implementation = f; },
         };
     };
+    fn.unhook = function () { return mg.unhook(); };
     return fn;
 }
 
-function wrapHandle(h, className) {
-    if (!h || h.isNull()) return null;
-    return new JObj(ptr(h), className);
+// ---- Member resolution (frida-compatible naming) ----
+// Methods are populated first and keep their own names; a field whose name
+// collides with an existing member (or starts with '$') is exposed under a
+// '_'-prefixed alias, repeating the prefix until unique -- the same rule as
+// frida-java-bridge lib/class-model.js model_add_method/model_add_field.
+// Both Java and field access use raw JNI types; only the exposed JS key is
+// renamed.
+const classInfoCache = new Map();
+
+function getClassInfo(dotName) {
+    let info = classInfoCache.get(dotName);
+    if (info) return info;
+    let methods = [];
+    let fields = [];
+    try { methods = loadMethods(dotName) || []; } catch (e) { methods = []; }
+    try { fields = loadFields(dotName) || []; } catch (e) { fields = []; }
+    const members = new Map();
+    for (const m of methods) {
+        if (m.name === '<clinit>' || m.name === '<init>') continue;
+        const key = m.name.startsWith('$') ? '_' + m.name : m.name;
+        if (!members.has(key)) members.set(key, { kind: 'method', name: m.name });
+    }
+    for (const f of fields) {
+        let key = f.name.startsWith('$') ? '_' + f.name : f.name;
+        while (members.has(key)) key = '_' + key;
+        members.set(key, { kind: 'field', name: f.name, sig: f.sig, static: !!f.static });
+    }
+    info = { methods, fields, members, superName: null, superLoaded: false };
+    classInfoCache.set(dotName, info);
+    return info;
+}
+
+// Superclass dot-name (cached; "" when java.lang.Object / unresolved).
+function superclassName(dotName) {
+    const info = getClassInfo(dotName);
+    if (info.superLoaded) return info.superName;
+    info.superLoaded = true;
+    info.superName = '';
+    try {
+        const p = N.superclassName(utf8(dotName));
+        if (p && !p.isNull()) {
+            const s = takeStr(p);
+            if (s && s.length > 0 && s !== 'java.lang.Object') info.superName = s;
+        }
+    } catch (e) { /* no superclass lookup available */ }
+    return info.superName;
+}
+
+// Resolve a member the way frida does: a member declared by the class itself
+// wins, then inherited instance fields, then nothing. Static fields are not
+// inherited (they belong to their declaring class), and methods already come
+// from jb_methodsJson, which walks supers itself.
+function resolveMember(dotName, prop) {
+    let name = dotName;
+    let guard = 0;
+    while (name && guard++ < 32) {
+        const info = getClassInfo(name);
+        const hit = info.members.get(prop);
+        if (hit !== undefined) {
+            if (hit.kind === 'method' || name === dotName) return hit;
+            if (!hit.static) return hit;   // inherited instance field
+            // inherited static field: not visible through the subclass
+        }
+        name = superclassName(name);
+    }
+    return null;
+}
+
+// JSON encoding for a value written into a field of JNI type `sig`. Unlike
+// boxArgFor(), object/array fields reject numbers/booleans loudly instead of
+// letting the native side silently store null.
+function fieldValueJson(v, sig) {
+    if (v === null || v === undefined) return 'null';
+    let handle = null;
+    if (v instanceof JObj) handle = v.$getHandle();
+    else if (typeof v === 'object' && v._h) handle = v._h;
+    if (handle !== null) return JSON.stringify({ $h: handle.toString() });
+    const t = sig[0];
+    if (t === 'L' || t === '[') {
+        if (typeof v === 'string' && t === 'L') return JSON.stringify(v);
+        throw new TypeError('expected a JObj, string or null for field of type ' + jniTypeToUser(sig));
+    }
+    if (typeof v === 'string' && t === 'C') return JSON.stringify(v.charCodeAt(0));
+    if (typeof v === 'number' || typeof v === 'boolean') return JSON.stringify(v);
+    throw new TypeError('unsupported value for field of type ' + jniTypeToUser(sig));
+}
+
+// Field accessor object: `Klass.STATIC_FIELD.value` or `obj.field.value`.
+// `holder` is the JObj for an instance field and null for a static field
+// (reading an instance field through the class wrapper throws, as in frida).
+function makeFieldAccessor(holder, clsHandle, name, sig, isStatic) {
+    return {
+        get value() {
+            let v;
+            if (isStatic) {
+                v = jstr(N.getStaticFieldJson(clsHandle, utf8(name), utf8(sig)));
+            } else {
+                if (!holder) throw new Error('Cannot access an instance field without an instance');
+                v = jstr(N.getFieldJson(holder.$getHandle(), utf8(name), utf8(sig)));
+            }
+            return unwrap(v, objectClassOf(sig));
+        },
+        set value(x) {
+            const json = fieldValueJson(x, sig);
+            if (isStatic) {
+                if (!N.setStaticFieldJson(clsHandle, utf8(name), utf8(sig), utf8(json)))
+                    throw new Error('cannot set static field ' + name + ' (' + sig + ')');
+            } else {
+                if (!holder) throw new Error('Cannot access an instance field without an instance');
+                if (!N.setFieldJson(holder.$getHandle(), utf8(name), utf8(sig), utf8(json)))
+                    throw new Error('cannot set field ' + name + ' (' + sig + ')');
+            }
+        },
+        get fieldType() { return jniTypeToUser(sig); },
+        get holder() { return holder; },
+    };
 }
 
 // A parsed JSON value -> JS value (JObj for handles).
@@ -249,6 +464,21 @@ function sigMatchLevel(sig, args) {
     return level;
 }
 
+// ---- Fast-path eligibility for hook implementations ----
+// Skip argsToJson + JSON.parse + JObj/Proxy allocation when the hook body
+// needs neither `this` nor any arguments.
+export function canSkipArgsMarshal(fn, isStatic, isCtor, argCount) {
+    if (typeof fn !== 'function') return false;
+    if (fn.noArgs === true) return true;
+    if (isStatic && !isCtor && argCount === 0) return true;
+    if (fn.length !== 0) return false;
+    const src = Function.prototype.toString.call(fn);
+    if (src.indexOf('[native code]') !== -1) return false;
+    if (!/^\s*(?:function(?:\s+[\w$]+)?\s*)?\(\s*\)/.test(src)) return false;
+    if (/\b(?:this|arguments|eval)\b/.test(src)) return false;
+    return true;
+}
+
 // ---- Callback context stack (for callOriginal during a hook) ----
 const cbStack = [];
 
@@ -256,7 +486,7 @@ const cbStack = [];
 // (void-safe: the Java caller receives null instead of a re-run original).
 export const SKIP = Object.freeze({ __hook_skip: true });
 
-// Active NativeCallbacks, keyed by hookId â€” kept strongly referenced so
+// Active NativeCallbacks, keyed by hookId - kept strongly referenced so
 // the QJS runtime never frees the C trampoline while LSPlant points at it.
 const activeHooks = new Map();
 
@@ -300,9 +530,14 @@ class Overload {
         this._ctor = !!isCtor;
         this._hookId = -1;
         this._cb = null;
+        this._impl = null;
     }
     get sig() { return this._sig; }
+    get methodName() { return this._name; }
+    get holder() { return Java.use(this._clsName); }
     get returnType() { return jniTypeToUser(sigRet(this._sig)); }
+    get argumentTypes() { return sigArgs(this._sig).map(jniTypeToUser); }
+    get type() { return this._ctor ? 1 : (this._static ? 2 : 3); }
 
     // --- static call ---
     callStatic() {
@@ -313,8 +548,7 @@ class Overload {
         const arr = args.map((a, i) => boxArgFor(a, types[i]));
         const r = jstr(N.callStaticJson(this._cls, utf8(this._name), utf8(this._sig),
                                         utf8('[' + arr.join(',') + ']')));
-        return unwrap(r, sigRet(this._sig).startsWith('L')
-            ? jniTypeToUser(sigRet(this._sig)) : null);
+        return unwrap(r, objectClassOf(sigRet(this._sig)));
     }
 
     // --- instance call ---
@@ -328,8 +562,7 @@ class Overload {
         const arr = args.map((a, i) => boxArgFor(a, types[i]));
         const r = jstr(N.callVirtualJson(obj, utf8(this._name), utf8(this._sig),
                                         utf8('[' + arr.join(',') + ']')));
-        return unwrap(r, sigRet(this._sig).startsWith('L')
-            ? jniTypeToUser(sigRet(this._sig)) : null);
+        return unwrap(r, objectClassOf(sigRet(this._sig)));
     }
 
     // --- constructor invoke ---
@@ -350,7 +583,9 @@ class Overload {
         const ctx = cbStack[cbStack.length - 1];
         const args = Array.prototype.slice.call(arguments);
         const types = sigArgs(this._sig);
-        const start = this._static || this._ctor ? 0 : 1; // raw args include this at 0
+        // Raw frame layout (LSPlant): parameter 0 is the receiver for every
+        // non-static hook, constructors included, then the declared params.
+        const start = this._static ? 0 : 1;
         if (args.length !== types.length)
             throw new Error('callOriginal arity: expected ' + types.length);
         // Sync JS-side args back into the raw array so mutations apply.
@@ -361,54 +596,79 @@ class Overload {
         }
         ctx.calledOriginal = true;
         const r = jstr(N.callOrigJson(ctx.hookId, ctx.argsPtr));
-        return unwrap(r, sigRet(this._sig).startsWith('L')
-            ? jniTypeToUser(sigRet(this._sig)) : null);
+        return unwrap(r, objectClassOf(sigRet(this._sig)));
     }
+
+    // --- hook implementation (getter returns the installed fn or null) ---
+    get implementation() { return this._impl || null; }
 
     // --- install hook ---
     set implementation(fn) {
-        if (typeof fn !== 'function') throw new Error('implementation must be a function');
+        if (fn === null || fn === undefined) {
+            // frida idiom: impl = null reverts the hook.
+            if (this._hookId >= 0) this.unhook();
+            return;
+        }
+        if (typeof fn !== 'function') throw new Error('implementation must be a function or null');
         if (this._hookId >= 0) this.unhook();
 
         const self = this;
         const retT = sigRet(this._sig);
         const types = sigArgs(this._sig);
+        const skipArgs = canSkipArgsMarshal(fn, this._static, this._ctor, types.length);
 
         // NativeCallback: int fn(void* thisObj, void* argsArray, void* outRetSlot)
         // return 0 = run original, 1 = replacement written to out slot.
         const cb = new NativeCallback(function (thisObj, argsPtr, outSlot) {
-            let parsed;
-            try {
-                parsed = jstr(N.argsToJson(self._hookId, argsPtr)) || [];
-            } catch (e) {
-                console.log('argsToJson failed: ' + e);
-                return 0;
-            }
             const ctx = { hookId: self._hookId, argsPtr: argsPtr, calledOriginal: false };
-            let userThis = null;
-            let userArgs = parsed;
-            if (!self._static && !self._ctor) {
-                userThis = unwrap(parsed[0], self._clsName);
-                userArgs = parsed.slice(1);
-            }
-            userArgs = userArgs.map(function (a, i) {
-                const t = types[i];
-                const cn = (t && t.startsWith('L')) ? jniTypeToUser(t) : null;
-                return unwrap(a, cn);
-            });
-
             let result;
-            cbStack.push(ctx);
-            try {
-                result = fn.apply(userThis, userArgs);
-            } catch (e) {
-                console.log('hook impl threw: ' + e);
+            if (skipArgs) {
+                cbStack.push(ctx);
+                try {
+                    result = fn.call(null);
+                } catch (e) {
+                    console.log('hook impl threw: ' + e);
+                    cbStack.pop();
+                    return ctx.calledOriginal ? 1 : 0;
+                }
                 cbStack.pop();
-                // If the original already ran inside callOriginal, do NOT
-                // return 0 (that would invoke the original a second time).
-                return ctx.calledOriginal ? 1 : 0;
+            } else {
+                let parsed;
+                try {
+                    parsed = jstr(N.argsToJson(self._hookId, argsPtr)) || [];
+                } catch (e) {
+                    console.log('argsToJson failed: ' + e);
+                    return 0;
+                }
+                let userThis = null;
+                let userArgs = parsed;
+                // LSPlant always puts the receiver at parameter 0 for every
+                // non-static hook, and `<init>` is an instance method, so a
+                // constructor hook gets `this` there too (see
+                // external/lsplant/lsplant/src/main/jni/lsplant.cc:42,
+                // "if (!is_static) parameter_types.push_back(this object)").
+                if (!self._static) {
+                    userThis = unwrap(parsed[0], self._clsName);
+                    userArgs = parsed.slice(1);
+                }
+                userArgs = userArgs.map(function (a, i) {
+                    const t = types[i];
+                    const cn = objectClassOf(t);
+                    return unwrap(a, cn);
+                });
+
+                cbStack.push(ctx);
+                try {
+                    result = fn.apply(userThis, userArgs);
+                } catch (e) {
+                    console.log('hook impl threw: ' + e);
+                    cbStack.pop();
+                    // If the original already ran inside callOriginal, do NOT
+                    // return 0 (that would invoke the original a second time).
+                    return ctx.calledOriginal ? 1 : 0;
+                }
+                cbStack.pop();
             }
-            cbStack.pop();
 
             if (result === SKIP) return 1; // impl explicitly blocked the original
             if (retT === 'V') return ctx.calledOriginal ? 1 : 0;
@@ -443,10 +703,12 @@ class Overload {
             id = N.hookMethod(this._cls, utf8(this._name), utf8(this._sig), cb);
         }
         if (id < 0) {
-            throw new Error('hook install failed: ' + this._clsName + '.' + this._name + this._sig);
+            throw new Error('hook install failed (' + hookErrorText(id) + '): ' +
+                            this._clsName + '.' + this._name + this._sig);
         }
         this._hookId = id;
         this._cb = cb;
+        this._impl = fn;
         activeHooks.set(id, this);
         console.log('hooked[' + id + '] ' + this._clsName + '.' +
             (this._ctor ? '<init>' : this._name) + this._sig);
@@ -454,10 +716,12 @@ class Overload {
 
     unhook() {
         if (this._hookId < 0) return false;
-        const ok = N.unhook(this._hookId) !== 0;
-        activeHooks.delete(this._hookId);
+        const id = this._hookId;
+        const ok = N.unhook(id) !== 0;
+        activeHooks.delete(id);
         this._hookId = -1;
         this._cb = null;
+        this._impl = null;
         return ok;
     }
 }
@@ -502,7 +766,7 @@ class MethodGroup {
         const list = this._ensure();
         if (list.length !== 1)
             throw new Error(this._name + ' has ' + list.length +
-                            ' overloads â€” use .overload(...)');
+                            ' overloads - use .overload(...)');
         return list[0];
     }
     // Pick an overload by argument types: exact matches win; a single
@@ -537,9 +801,33 @@ class MethodGroup {
         const ov = this._pick(args);
         return ov.invoke.apply(ov, args);
     }
-    get implementation() { throw new Error('use .overload(...).implementation or single-overload assignment'); }
+    get implementation() { return this._single().implementation; }
     set implementation(fn) { this._single().implementation = fn; }
     callOriginal() { return this._single().callOriginal.apply(this._single(), arguments); }
+    // Revert every overload's hook (frida uses `impl = null`; both work).
+    unhook() {
+        let ok = false;
+        for (const o of this._ensure()) {
+            if (o.unhook()) ok = true;
+        }
+        return ok;
+    }
+    get overloads() { return this._ensure().slice(); }
+}
+
+// MethodGroups are memoised per (class, method name) so that hook state
+// (`implementation`, `unhook()`) survives across repeated property accesses
+// (`Klass.foo.implementation` then `Klass.foo.implementation = ...`).
+const methodGroupCache = new Map();
+
+function getMethodGroup(clsHandle, dotName, name, isCtor) {
+    const key = dotName + '#' + (isCtor ? '<init>' : name);
+    let mg = methodGroupCache.get(key);
+    if (!mg) {
+        mg = new MethodGroup(clsHandle, dotName, isCtor ? '<init>' : name, isCtor);
+        methodGroupCache.set(key, mg);
+    }
+    return mg;
 }
 
 // =====================================================================
@@ -564,6 +852,9 @@ function makeCallable(mg) {
         get(t, prop) {
             if (typeof prop === 'string' && (prop in mg)) {
                 const v = mg[prop];
+                // `implementation` is the user's function, not a method on mg:
+                // binding it would break identity (`Klass.foo.impl === fn`).
+                if (prop === 'implementation') return v;
                 return typeof v === 'function' ? v.bind(mg) : v;
             }
             if (prop in t) {
@@ -582,13 +873,12 @@ function makeCallable(mg) {
 
 function makeJClass(dotName) {
     const clsHandle = findClassHandle(dotName);
-    const methods = loadMethods(dotName);
-    const fields = loadFields(dotName);
+    const info = getClassInfo(dotName);
     const methodNames = new Set();
     const staticFields = new Map();
     const instFields = new Map();
-    for (const m of methods) if (m.name !== '<clinit>') methodNames.add(m.name);
-    for (const f of fields) {
+    for (const m of info.methods) if (m.name !== '<clinit>') methodNames.add(m.name);
+    for (const f of info.fields) {
         if (f.static) staticFields.set(f.name, f.sig);
         else instFields.set(f.name, f.sig);
     }
@@ -596,36 +886,61 @@ function makeJClass(dotName) {
     const target = {
         $className: dotName,
         $handle: clsHandle,
-        $new: makeCallable(new MethodGroup(clsHandle, dotName, '<init>', true)),
+        $new: makeCallable(getMethodGroup(clsHandle, dotName, '<init>', true)),
         $methods: Array.from(methodNames),
         $fields: { static: staticFields, instance: instFields },
     };
     return new Proxy(target, {
         get(t, prop) {
-            // Own-property check only â€” `prop in t` would match JS prototype
+            // Own-property check only - `prop in t` would match JS prototype
             // names (toString/valueOf/constructor...) and return natives.
             if (Object.prototype.hasOwnProperty.call(t, prop)) return t[prop];
             if (typeof prop !== 'string') return undefined;
-            if (methodNames.has(prop)) return makeCallable(new MethodGroup(clsHandle, dotName, prop, false));
-            if (staticFields.has(prop)) {
-                const sig = staticFields.get(prop);
-                return {
-                    get value() {
-                        const v = jstr(N.getStaticFieldJson(clsHandle, utf8(prop), utf8(sig)));
-                        return unwrap(v, sig.startsWith('L') ? jniTypeToUser(sig) : null);
-                    },
-                    set value(x) {
-                        N.setStaticFieldJson(clsHandle, utf8(prop), utf8(sig), utf8(boxArgFor(x, sig[0])));
-                    },
-                };
+            if (prop === '$alloc' || prop === '$init') {
+                throw new Error('Java ' + prop + ' is not supported in the fkiab bridge; ' +
+                                'hook constructors with $new.overload(...).implementation');
+            }            let member = null;
+            try { member = resolveMember(dotName, prop); } catch (e) { member = null; }
+            if (member === null) return undefined;
+            if (member.kind === 'method') {
+                return makeCallable(getMethodGroup(clsHandle, dotName, member.name, false));
             }
-            return undefined;
+            if (member.static) {
+                return makeFieldAccessor(null, clsHandle, member.name, member.sig, true);
+            }
+            // Instance field looked up on the class wrapper: frida returns a
+            // Field whose value access throws until you use an instance.
+            return makeFieldAccessor(null, clsHandle, member.name, member.sig, false);
+        },
+        has(t, prop) {
+            if (typeof prop !== 'string') return prop in t;
+            if (Object.prototype.hasOwnProperty.call(t, prop)) return true;
+            try { return resolveMember(dotName, prop) !== null; } catch (e) { return false; }
         },
     });
 }
 
+let androidVersionCache;
+
 export const Java = {
     _wrappers: new Map(),
+    // frida feature-detection surface: the bridge is present iff the module
+    // injected it (it is, before any script unit runs).
+    get available() { return true; },
+    // Android release string, e.g. "14" (frida reads ro.build.version.release;
+    // here it comes from android.os.Build$VERSION.RELEASE).
+    get androidVersion() {
+        if (androidVersionCache === undefined) {
+            try {
+                const V = this.use('android.os.Build$VERSION');
+                const v = V.RELEASE.value;
+                androidVersionCache = (v === undefined) ? null : v;
+            } catch (e) {
+                androidVersionCache = null;
+            }
+        }
+        return androidVersionCache;
+    },
     use(name) {
         if (!this._wrappers.has(name)) {
             this._wrappers.set(name, makeJClass(name));
@@ -655,9 +970,68 @@ export const Java = {
         if (klass && klass.$className) obj._cls = klass.$className;
         return obj;
     },
+    // New wrapper over the same object with its own global ref, so it stays
+    // valid after the hook callback that produced it returns (frida: retain).
+    retain(obj) {
+        if (!obj || typeof obj.$clone !== 'function')
+            throw new TypeError('Java.retain expects a JObj');
+        return obj.$clone();
+    },
+    isMainThread() {
+        try {
+            const Looper = this.use('android.os.Looper');
+            const my = Looper.myLooper();
+            if (my === null || my === undefined) return false;
+            const main = Looper.getMainLooper();
+            if (main === null || main === undefined) return false;
+            return my.$isSameObject(main);
+        } catch (e) {
+            return false;
+        }
+    },
+    // Same semantics as frida's ACC_* method-access flags (index.js).
+    ACC_PUBLIC: 0x0001, ACC_PRIVATE: 0x0002, ACC_PROTECTED: 0x0004,
+    ACC_STATIC: 0x0008, ACC_FINAL: 0x0010, ACC_SYNCHRONIZED: 0x0020,
+    ACC_BRIDGE: 0x0040, ACC_VARARGS: 0x0080, ACC_NATIVE: 0x0100,
+    ACC_ABSTRACT: 0x0400, ACC_STRICT: 0x0800, ACC_SYNTHETIC: 0x1000,
+    // Explicitly mark a hook implementation as needing neither `this` nor
+    // arguments so dispatch skips argument marshalling.
+    noArgs(fn) {
+        if (typeof fn !== 'function') throw new TypeError('noArgs expects a function');
+        fn.noArgs = true;
+        return fn;
+    },
+    _canSkipArgsMarshal: canSkipArgsMarshal,
+    _sigArgs: sigArgs,
     // The bridge is fully initialized before app scripts run.
     perform(fn) { return fn(); },
+    performNow(fn) { return fn(); },
 };
+
+// Known frida-java-bridge entry points this bridge deliberately does not
+// provide: a clear error beats a bare "not a function" when porting a script.
+// Only names frida really has -- `Java.release`/`Java.heapDump` are not frida
+// API, so they stay undefined rather than getting a stub.
+function unsupportedMember(label, hint) {
+    const fn = function () {
+        throw new Error(label + ' is not supported in the fkiab bridge' +
+                        (hint ? '; ' + hint : ''));
+    };
+    Object.defineProperty(fn, 'name', { value: label });
+    return fn;
+}
+const NOT_SUPPORTED = [
+    'choose', 'enumerateLoadedClasses', 'enumerateLoadedClassesSync',
+    'enumerateClassLoaders', 'enumerateClassLoadersSync', 'enumerateMethods',
+    'registerClass', 'openClassFile', 'backtrace', 'synchronized',
+    'deoptimizeAll', 'deoptimizeMethod', 'deoptimizeBootImage',
+    'scheduleOnMainThread',
+];
+for (const name of NOT_SUPPORTED) {
+    if (!(name in Java)) {
+        Java[name] = unsupportedMember('Java.' + name);
+    }
+}
 
 // Example-style loader lookup. Our bridge uses one wide loader (helper
 // loader -> app loader) for every class, so a single factory serves

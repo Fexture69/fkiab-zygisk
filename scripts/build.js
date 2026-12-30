@@ -40,9 +40,10 @@ function compile(packageName) {
 
     console.log(`Compiling: ${packageName}`);
     if (packageName == "global") {
-        // no -c: minifier would rename the APP_SCRIPT_GOES_HERE / USER_SCRIPT_GOES_HERE markers
+        // no -c: keeps __FKIAB_SCRIPTS / debug readability intact
         execSync(`npx frida-compile "${input}" -o "${output}" -S -B iife -T none`, { stdio: "inherit" });
     } else {
+        // Compiles il2cpp.js and per-app scripts into minified standalone IIFEs
         execSync(`npx frida-compile "${input}" -o "${output}" -c -S -B iife -T none`, { stdio: "inherit" });
     }
 
