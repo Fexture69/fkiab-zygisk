@@ -1,12 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="my_primary">#FF9000</color>
-    <color name="my_on_primary">#FFFFFF</color>
-    <color name="my_primary_container">#FFDDB3</color>
-    <color name="my_on_primary_container">#2B1700</color>
-    <color name="my_secondary">#795900</color>
-    <color name="my_on_secondary">#FFFFFF</color>
-    <color name="my_secondary_container">#FFDF9C</color>
-    <color name="my_on_secondary_container">#261A00</color>
-    <!-- Icons drawn as a plain src, which nothing tints. -->
-    <color name="my_icon">#49454F</color>
+    <!-- FKZG Calm Instrumentation light palette (WCAG AA audited) -->
+    <color name="primary">#E87A00</color>
+    <color name="on_primary">#171614</color>
+    <color name="primary_container">#FFE4C2</color>
+    <color name="secondary">#795900</color>
+    <color name="secondary_container">#FFDF9C</color>
+    <color name="canvas">#F6F5F1</color>
+    <color name="card">#FFFFFF</color>
+    <color name="elevated">#EFECE6</color>
+    <color name="stroke">#E4E0D8</color>
+    <color name="stroke_active">#E89430</color>
+    <color name="text_primary">#171614</color>
+    <color name="text_secondary">#646059</color>
+    <color name="text_tertiary">#6B655C</color>
+    <color name="ok">#167447</color>
+    <color name="warn">#8A5100</color>
+    <color name="error">#C62828</color>
+    <color name="error_container">#FDECEC</color>
+
+    <!-- Accessible accent, control boundaries & container ink -->
+    <color name="accent_ink">#884000</color>
+    <color name="stroke_control">#82796D</color>
+    <color name="on_primary_container">#663000</color>
+    <color name="on_secondary_container">#503800</color>
+    <color name="on_error_container">#8D1E1E</color>
+    <color name="switch_track_off">#EFECE6</color>
+    <color name="switch_thumb_off">#646059</color>
+    <color name="ripple">#1F884000</color>
+
+    <!-- Icons drawn as plain src -->
+    <color name="my_icon">#4A4640</color>
+
+    <!-- Code, editor & diagnostic console palette (shared across themes) -->
+    <color name="editor_surface">#FAF9F6</color>
+    <color name="code_surface">#14171F</color>
+    <color name="code_text">#E2E8F0</color>
+    <color name="code_muted">#94A3B8</color>
+    <color name="log_info">#38BDF8</color>
+    <color name="log_warn">#FBBF24</color>
+    <color name="log_error">#FB7185</color>
+    <color name="log_js">#FFB866</color>
+    <color name="code_stroke">#64748B</color>
 </resources>

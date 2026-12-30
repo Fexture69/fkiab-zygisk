@@ -1,23 +1,30 @@
 package fg
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.util.Log
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
-import android.widget.Toast
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -25,98 +32,177 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.viewpager2.adapter.FragmentStateAdapter
 import androidx.viewpager2.widget.ViewPager2
-import kotlinx.coroutines.launch
-import com.fkiab.zygisk.*
 import com.fkiab.zygisk.R
-import com.fkiab.zygisk.question
-import com.fkiab.zygisk.space
 import com.fkiab.zygisk.httpsGithubComStalerootFkiabZygisk
 import com.fkiab.zygisk.httpsTMeFkiab
+import com.fkiab.zygisk.question
+import com.fkiab.zygisk.space
 import com.fkiab.zygisk.tgResolveDomainFkiab
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.bottomnavigation.BottomNavigationView
+import com.google.android.material.navigation.NavigationBarView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-// the app's three screens, one per bottom navigation item: the module's scope, its scripts and its log
+/**
+ * Main FKZG host shell: compact top bar, evidence-driven module status indicator, three
+ * task-focused environments (Scope, Scripts, Output), and adaptive navigation (bottom bar in
+ * portrait, navigation rail in landscape).
+ */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var viewPager: ViewPager2
-    private lateinit var bottomNav: BottomNavigationView
+    private lateinit var navBar: NavigationBarView
     private lateinit var toolbar: MaterialToolbar
+    private lateinit var moduleStatusPanel: View
+    private lateinit var statusDot: View
+    private lateinit var statusPrimary: TextView
+    private lateinit var statusSecondary: TextView
+    private lateinit var statusChevron: ImageView
 
     private val viewModel: MainViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
         val root = findViewById<View>(R.id.root)
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
         WindowCompat.getInsetsController(window, root).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightStatusBars = !isNight
+            isAppearanceLightNavigationBars = !isNight
         }
-        root.post {
-            val rootWindowInsets = ViewCompat.getRootWindowInsets(root) ?: return@post
-            val systemBars = rootWindowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            // The bottom bar sits in the navigation bar area itself, so the root keeps no
-            // bottom padding and the bar's surface fills that strip instead of leaving a gap.
-            root.setPadding(systemBars.left, systemBars.top, systemBars.right, 0)
+
+        navBar = findViewById(R.id.navBar)
+        val isBottomNav = navBar is BottomNavigationView
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            if (isBottomNav) {
+                view.setPadding(systemBars.left, systemBars.top, systemBars.right, 0)
+            } else {
+                view.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom)
+            }
+            insets
+        }
+
+        if (isBottomNav) {
+            ViewCompat.setOnApplyWindowInsetsListener(navBar) { view, insets ->
+                val bar = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+                view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bar)
+                insets
+            }
         }
 
         toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
         supportActionBar?.title = titleText()
+        supportActionBar?.subtitle = null
 
-        lifecycleScope.launch {
-            // root is asked for exactly once for the whole life of the activity, here, before
-            // any page has asked for anything: the shell this opens is the one every su command
-            // in ModuleFiles is written into, so the root manager sees one request per app run
-            // and the title's subtitle can say what that request got.
-            startSu()
+        moduleStatusPanel = findViewById(R.id.moduleStatusPanel)
+        statusDot = findViewById(R.id.statusDot)
+        statusPrimary = findViewById(R.id.statusPrimary)
+        statusSecondary = findViewById(R.id.statusSecondary)
+        statusChevron = findViewById(R.id.statusChevron)
 
-            // the log stream belongs to the app, not to the log page: it opens here once for
-            // the run and fills the buffer while any page is shown, so the page is already full
-            // with the log the moment it is opened
-            viewModel.startLogcatStreaming()
-
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.state.collect {
-                    // the subtitle keeps up with the shell's answer
-                    supportActionBar?.subtitle = rootAccessStatus()
+        ViewCompat.setAccessibilityDelegate(
+            moduleStatusPanel,
+            object : AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfoCompat,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
                 }
+            }
+        )
+
+        moduleStatusPanel.setOnClickListener {
+            if (viewPager.currentItem != PAGE_LOGS) {
+                viewPager.setCurrentItem(PAGE_LOGS, true)
             }
         }
 
         viewPager = findViewById(R.id.viewPager)
-        bottomNav = findViewById(R.id.bottomNav)
-
-        // The bar keeps its own background down to the navigation bar, using that height as
-        // padding for the labels instead of leaving an empty strip below the app.
-        ViewCompat.setOnApplyWindowInsetsListener(bottomNav) { view, insets ->
-            val bar = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
-            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bar)
-            insets
-        }
-
         viewPager.adapter = ScreensAdapter(this)
         viewPager.offscreenPageLimit = 2
+        // Keep horizontal swipe disabled so horizontal filter scrollers and log text selection work cleanly.
         viewPager.isUserInputEnabled = false
 
-        bottomNav.setOnItemSelectedListener { item ->
-            viewPager.setCurrentItem(pageOf(item.itemId), true)
+        navBar.setOnItemSelectedListener { item ->
+            viewPager.setCurrentItem(pageOf(item.itemId), false)
             true
         }
 
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 val itemId = itemOf(position)
-                if (bottomNav.selectedItemId != itemId) {
-                    bottomNav.selectedItemId = itemId
+                if (navBar.selectedItemId != itemId) {
+                    navBar.selectedItemId = itemId
                 }
-
-                // the toolbar offers what the new screen can do
+                updateStatusPanelVisibility(position)
+                updateModuleStatusPanel()
                 invalidateOptionsMenu()
             }
         })
+
+        val initialPage = savedInstanceState?.getInt(KEY_CURRENT_PAGE, PAGE_SCOPE) ?: PAGE_SCOPE
+        viewPager.setCurrentItem(initialPage, false)
+        navBar.selectedItemId = itemOf(initialPage)
+        updateStatusPanelVisibility(initialPage)
+        updateModuleStatusPanel()
+
+        lifecycleScope.launch {
+            // Request su exactly once per app run, off the main thread.
+            val shellStatus = withContext(Dispatchers.IO) { startSu() }
+            viewModel.updateRootStatusFromShell(shellStatus)
+            viewModel.startLogcatStreaming()
+            viewModel.refresh()
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    viewModel.state.collect {
+                        updateModuleStatusPanel()
+                    }
+                }
+                launch {
+                    viewModel.moduleActivity.collect {
+                        updateModuleStatusPanel()
+                    }
+                }
+                launch {
+                    viewModel.navigateToPage.collect { page ->
+                        if (page in 0 until PAGE_COUNT) {
+                            viewPager.setCurrentItem(page, false)
+                        }
+                    }
+                }
+                launch {
+                    // Refresh relative "last observed activity" timestamp gently while active.
+                    while (isActive) {
+                        delay(5_000L)
+                        if (viewModel.moduleActivity.value is ModuleActivityState.Responding) {
+                            updateModuleStatusPanel()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::viewPager.isInitialized) {
+            outState.putInt(KEY_CURRENT_PAGE, viewPager.currentItem)
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -124,57 +210,17 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
-        // the toolbar only offers what the current page can do
-        val onLogs = viewPager.currentItem == PAGE_LOGS
-        val onScope = viewPager.currentItem == PAGE_SCOPE
-
-        menu.findItem(R.id.action_logs_retry)?.isVisible = onLogs
-
-        // the auto-scroll toggle says what it holds: the arrow points at the bar below it
-        menu.findItem(R.id.action_autoscroll)?.apply {
-            isVisible = onLogs
-            isChecked = viewModel.autoScroll
-            setIcon(if (viewModel.autoScroll) R.drawable.ic_autoscroll else R.drawable.ic_autoscroll_off)
-        }
-
-        menu.findItem(R.id.action_copy_logs)?.isVisible = onLogs
-
-        menu.findItem(R.id.action_github)?.isVisible = onScope
-        menu.findItem(R.id.action_telegram)?.isVisible = onScope
-
-        return super.onPrepareOptionsMenu(menu)
-    }
-
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
-            R.id.action_logs_retry -> {
-                viewModel.retryLogcatStreaming()
-                true
-            }
-
-            R.id.action_autoscroll -> {
-                viewModel.autoScroll = !viewModel.autoScroll
-                item.isChecked = viewModel.autoScroll
-                item.setIcon(if (viewModel.autoScroll) R.drawable.ic_autoscroll else R.drawable.ic_autoscroll_off)
-                true
-            }
-
-            R.id.action_copy_logs -> {
-                copyLogsToClipboard()
-                true
-            }
-
             R.id.action_github -> {
                 openUrl(httpsGithubComStalerootFkiabZygisk())
                 true
             }
 
             R.id.action_telegram -> {
-                // the tg:// scheme opens the Telegram app itself; t.me falls back to the browser
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tgResolveDomainFkiab())))
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     openUrl(httpsTMeFkiab())
                 }
                 true
@@ -184,38 +230,131 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Puts the whole log on the clipboard, the way the copy button on the log page asks for it. */
-    private fun copyLogsToClipboard() {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(comFkiabZygisk(), viewModel.getLogs()))
-        Toast.makeText(this, LogsCopied(), Toast.LENGTH_SHORT).show()
+    /**
+     * Suppresses the duplicated global status panel on Output in landscape or compact/high-font-scale
+     * portrait viewports so the diagnostic console retains maximum usable height.
+     */
+    private fun updateStatusPanelVisibility(page: Int) {
+        val cfg = resources.configuration
+        val isLandscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val isCompactPortrait = cfg.screenHeightDp < 640 || cfg.fontScale >= 1.5f
+        val hideOnOutput = page == PAGE_LOGS && (isLandscape || isCompactPortrait)
+        moduleStatusPanel.isVisible = !hideOnOutput
+    }
+
+    private fun updateModuleStatusPanel() {
+        val rootStatus = viewModel.state.value.rootStatus
+        val activity = viewModel.moduleActivity.value
+
+        val primaryText: String
+        val secondaryText: String
+        val dotColorRes: Int
+
+        when (rootStatus) {
+            RootStatus.CHECKING -> {
+                primaryText = getString(R.string.fk_status_checking_root)
+                secondaryText = getString(R.string.fk_module_unknown)
+                dotColorRes = R.color.warn
+            }
+
+            RootStatus.DENIED -> {
+                primaryText = getString(R.string.fk_status_root_denied)
+                secondaryText = getString(R.string.fk_status_unavailable)
+                dotColorRes = R.color.error
+            }
+
+            RootStatus.MISSING_SU -> {
+                primaryText = getString(R.string.fk_status_root_missing)
+                secondaryText = getString(R.string.fk_status_unavailable)
+                dotColorRes = R.color.error
+            }
+
+            RootStatus.GRANTED -> {
+                when (activity) {
+                    is ModuleActivityState.Responding -> {
+                        primaryText = getString(R.string.fk_status_module_responding)
+                        secondaryText = getString(
+                            R.string.fk_status_last_activity,
+                            formatRelativeAge(activity.lastObservedMs)
+                        )
+                        dotColorRes = R.color.ok
+                    }
+
+                    ModuleActivityState.Unavailable -> {
+                        primaryText = getString(R.string.fk_status_root_granted)
+                        secondaryText = getString(R.string.fk_status_unavailable)
+                        dotColorRes = R.color.warn
+                    }
+
+                    ModuleActivityState.NotVerified -> {
+                        primaryText = getString(R.string.fk_status_root_granted)
+                        secondaryText = getString(R.string.fk_module_unknown)
+                        dotColorRes = R.color.warn
+                    }
+                }
+            }
+        }
+
+        statusDot.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, dotColorRes))
+        statusPrimary.text = primaryText
+        statusSecondary.text = secondaryText
+        val onOutput = ::viewPager.isInitialized && viewPager.currentItem == PAGE_LOGS
+        statusChevron.isVisible = !onOutput
+
+        moduleStatusPanel.contentDescription = if (onOutput) {
+            "$primaryText. $secondaryText."
+        } else {
+            "$primaryText. $secondaryText. ${getString(R.string.fk_status_open_output)}."
+        }
+    }
+
+    private fun formatRelativeAge(timestampMs: Long): String {
+        val diffSec = ((System.currentTimeMillis() - timestampMs) / 1000L).coerceAtLeast(0L)
+        return when {
+            diffSec < 3L -> getString(R.string.fk_status_just_now)
+            diffSec < 60L -> getString(R.string.fk_status_seconds_ago, diffSec)
+            diffSec < 3600L -> getString(R.string.fk_status_minutes_ago, diffSec / 60L)
+            else -> getString(R.string.fk_status_hours_ago, diffSec / 3600L)
+        }
     }
 
     private fun openUrl(url: String) {
+        // Every browser launch goes through here, so this is the one place that
+        // has to refuse a non-web scheme: a script's `// url:` header is author
+        // supplied, and `intent:`/`file:` must never reach ACTION_VIEW.
+        if (!isSafeHttpUrl(url)) {
+            Log.w("FKIAB-APP", "refusing to open a non-http(s) url: $url")
+            return
+        }
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        } catch (e: Exception) {
-            // no browser installed; nothing else to try
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())))
+        } catch (_: Exception) {
+            // No browser installed.
         }
     }
 
     private fun versionName(): String {
         return try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: question()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             question()
         }
     }
 
-    /** The module's name with the version alongside, which is all the title has to say. */
     private fun titleText(): CharSequence {
-        val name = getString(R.string.title_name)
+        val name = getString(R.string.app_name)
         val version = versionName()
         val text = SpannableString(name + space() + version)
         val from = name.length + 1
 
         text.setSpan(RelativeSizeSpan(VERSION_SCALE), from, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-
+        text.setSpan(
+            ForegroundColorSpan(ContextCompat.getColor(this, R.color.text_tertiary)),
+            from,
+            text.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
         return text
     }
 
@@ -236,7 +375,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private class ScreensAdapter(activity: FragmentActivity) : FragmentStateAdapter(activity) {
-
         override fun getItemCount() = PAGE_COUNT
 
         override fun createFragment(position: Int): Fragment {
@@ -253,8 +391,8 @@ class MainActivity : AppCompatActivity() {
         const val PAGE_SCRIPTS = 1
         const val PAGE_LOGS = 2
 
-        private const val VERSION_SCALE = 0.6f
-
+        private const val KEY_CURRENT_PAGE = "current_page"
+        private const val VERSION_SCALE = 0.58f
         private const val PAGE_COUNT = 3
     }
 }

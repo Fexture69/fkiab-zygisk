@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="20dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="24dp">
+
+        <View
+            android:layout_width="36dp"
+            android:layout_height="4dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_sheet_handle"
+            android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/optionsTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:accessibilityHeading="true"
+            android:text="@string/fk_options"
+            android:textAppearance="@style/TextAppearance.FKZG.SheetTitle" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:paddingEnd="12dp"
+                android:text="@string/fk_opt_follow_latest"
+                android:textAppearance="@style/TextAppearance.FKZG.Row" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/followTailSwitch"
+                android:layout_width="64dp"
+                android:layout_height="wrap_content"
+                android:background="@drawable/fk_switch_focus"
+                android:contentDescription="@string/fk_opt_follow_latest"
+                android:minWidth="48dp"
+                android:minHeight="48dp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="12dp"
+            android:background="@color/stroke"
+            android:importantForAccessibility="no" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/optCopyVisible"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/fk_opt_copy_visible" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/optCopyAll"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/fk_opt_copy_all" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/optExport"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/fk_opt_export" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/optClearView"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/fk_opt_clear_view" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/optRestartStream"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/fk_opt_restart_stream" />
+
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>

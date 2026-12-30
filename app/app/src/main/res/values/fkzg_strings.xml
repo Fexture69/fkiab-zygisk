@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Core labels & navigation -->
+    <string name="fk_nav_scope">Scope</string>
+    <string name="fk_nav_scripts">Scripts</string>
+    <string name="fk_nav_output">Output</string>
+
+    <!-- Module status indicator -->
+    <string name="fk_status_checking_root">Checking root access…</string>
+    <string name="fk_status_root_granted">Root granted</string>
+    <string name="fk_status_root_denied">Root access denied</string>
+    <string name="fk_status_root_missing">Root access required</string>
+    <string name="fk_status_unavailable">Status unavailable</string>
+    <string name="fk_status_module_responding">Module responding</string>
+    <string name="fk_module_unknown">Module activity not verified</string>
+    <string name="fk_status_last_activity">Last observed activity · %1$s</string>
+    <string name="fk_status_just_now">just now</string>
+    <string name="fk_status_seconds_ago">%1$d s ago</string>
+    <string name="fk_status_minutes_ago">%1$d min ago</string>
+    <string name="fk_status_hours_ago">%1$d h ago</string>
+    <string name="fk_status_open_output">View output</string>
+
+    <!-- Output diagnostic console -->
+    <string name="fk_output">Output</string>
+    <string name="fk_waiting">Waiting for activity</string>
+    <string name="fk_live_output">Live output</string>
+    <string name="fk_display_paused">Display paused</string>
+    <string name="fk_reading_history">Reading history</string>
+    <string name="fk_output_unavailable">Output unavailable</string>
+    <string name="fk_root_required">Root access required</string>
+    <string name="fk_root_required_output_hint">Allow root access for FKZG to stream module logs.</string>
+    <string name="fk_buffer_trimmed">Older events removed from buffer</string>
+    <string name="fk_pause">Pause</string>
+    <string name="fk_resume">Resume</string>
+    <string name="fk_all">All</string>
+    <string name="fk_js">JS</string>
+    <string name="fk_errors">Errors</string>
+    <string name="fk_options">Options</string>
+    <string name="fk_log_region">Log output</string>
+    <string name="fk_no_events">No activity yet</string>
+    <string name="fk_no_events_hint">Open a selected app to see its activity here.</string>
+    <string name="fk_go_to_scope">Go to Scope</string>
+    <string name="fk_retry">Retry</string>
+    <string name="fk_show_all">Show all</string>
+    <string name="fk_new_events">Show new events</string>
+    <string name="fk_empty_filter">No matching events</string>
+    <string name="fk_empty_filter_hint">Select All to see the other events.</string>
+    <string name="fk_opt_copy_visible">Copy visible output</string>
+    <string name="fk_opt_copy_all">Copy all buffered output</string>
+    <string name="fk_opt_export">Export raw output…</string>
+    <string name="fk_opt_clear_view">Clear view (local buffer only)</string>
+    <string name="fk_opt_follow_latest">Follow latest output</string>
+    <string name="fk_opt_restart_stream">Restart log stream</string>
+    <string name="fk_copied_output">Output copied</string>
+    <string name="fk_exported_output">Output exported</string>
+    <string name="fk_export_failed">Couldn\'t export output</string>
+    <string name="fk_view_cleared">Local view buffer cleared</string>
+
+    <plurals name="fk_new_events_count">
+        <item quantity="one">%1$d new event</item>
+        <item quantity="other">%1$d new events</item>
+    </plurals>
+    <plurals name="fk_events_count">
+        <item quantity="one">%1$d event</item>
+        <item quantity="other">%1$d events</item>
+    </plurals>
+    <plurals name="fk_selected_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
+
+    <!-- Scope package manager -->
+    <string name="fk_scope_title">Scope</string>
+    <string name="fk_scope_search_hint">Find app or package</string>
+    <string name="fk_scope_selected_chip">Selected (%1$d)</string>
+    <string name="fk_scope_all_apps">All apps</string>
+    <string name="fk_scope_not_in_scope">Not in scope</string>
+    <string name="fk_scope_sort_cd">Sort and filter options</string>
+    <string name="fk_scope_sort_name">Sort by name (A–Z)</string>
+    <string name="fk_scope_sort_selected">Sort selected first</string>
+    <string name="fk_scope_sort_package">Sort by package name</string>
+    <string name="fk_scope_loading">Reading installed apps…</string>
+    <string name="fk_scope_none_selected_title">No apps selected</string>
+    <string name="fk_scope_none_selected_hint">Browse installed apps to configure scope.</string>
+    <string name="fk_scope_browse_all">Browse all apps</string>
+    <string name="fk_scope_no_matches_title">No matching apps</string>
+    <string name="fk_scope_no_matches_hint">Try another name or package.</string>
+    <string name="fk_clear_search">Clear search</string>
+    <string name="fk_details">App details</string>
+    <string name="fk_scope">Run in this app</string>
+    <string name="fk_scope_run_in">Run in %1$s</string>
+    <string name="fk_working">Updating configuration…</string>
+    <string name="fk_scope_write_failed">Couldn\'t update scope.</string>
+    <string name="fk_scope_root_denied">Root access required to change scope.</string>
+    <string name="fk_scope_uninstalled">App no longer installed</string>
+    <string name="fk_scope_in_scope">In scope</string>
+    <string name="fk_scope_not_selected">Not selected</string>
+    <string name="fk_activation_confirmed">Activation confirmed</string>
+    <string name="fk_activation_not_verified">Activation not verified</string>
+    <string name="fk_activation_no_event">No matching activation event observed.</string>
+    <string name="fk_activation_skipped">Skipped in latest session</string>
+    <string name="fk_activation_error">Activation error observed</string>
+    <string name="fk_app_actions">App actions</string>
+    <string name="fk_open_app">Open app</string>
+    <string name="fk_android_app_info">Android app info</string>
+    <string name="fk_force_stop">Force stop</string>
+    <string name="fk_remove_from_scope">Remove from scope</string>
+    <string name="fk_associated_scripts">Associated scripts</string>
+    <string name="fk_no_associated_scripts">No associated scripts</string>
+
+    <!-- Scripts library -->
+    <string name="fk_scripts_title">Scripts</string>
+    <string name="fk_scripts_enabled_summary">%1$d of %2$d enabled</string>
+    <string name="fk_scripts_search_cd">Search scripts</string>
+    <string name="fk_scripts_search_hint">Find script or package</string>
+    <string name="fk_scripts_new">New</string>
+    <string name="fk_scripts_section_user">USER SCRIPTS</string>
+    <string name="fk_scripts_section_bundled">BUNDLED SCRIPTS</string>
+    <string name="fk_scripts_user_label">User script</string>
+    <string name="fk_scripts_bundled_readonly">Bundled · Read-only</string>
+    <string name="fk_scripts_loading">Reading scripts…</string>
+    <string name="fk_scripts_no_user">Create or import a JavaScript file.</string>
+    <string name="fk_scripts_empty_title">No scripts available</string>
+    <string name="fk_scripts_empty_hint">Create a script to get started.</string>
+    <string name="fk_scripts_no_matches_title">No matching scripts</string>
+    <string name="fk_scripts_no_matches_hint">No scripts match your search.</string>
+    <string name="fk_scripts_root_denied">Root access required to update scripts.</string>
+    <string name="fk_scripts_saving">Saving changes…</string>
+    <string name="fk_scripts_toggle_failed">Couldn\'t update script state.</string>
+    <string name="fk_scripts_enable_cd">Enable %1$s script</string>
+    <string name="fk_scripts_details_cd">Script details for %1$s</string>
+    <string name="fk_scripts_create">Create script</string>
+    <string name="fk_scripts_import">Import JavaScript file…</string>
+    <string name="fk_scripts_import_failed">Couldn\'t read selected file.</string>
+    <string name="fk_script_details">Script details</string>
+    <string name="fk_script_language">Language</string>
+    <string name="fk_script_javascript">JavaScript</string>
+    <string name="fk_script_configuration">Configuration</string>
+    <string name="fk_script_target">Target</string>
+    <string name="fk_script_updated">Updated</string>
+    <string name="fk_script_enabled">Enabled</string>
+    <string name="fk_script_disabled">Disabled</string>
+    <string name="fk_script_edit">Open editor</string>
+    <string name="fk_script_inspect">Inspect source</string>
+    <string name="fk_script_duplicate">Duplicate</string>
+    <string name="fk_script_save_copy">Save a copy</string>
+    <string name="fk_script_export">Export script…</string>
+    <string name="fk_script_delete">Delete script</string>
+    <string name="fk_script_delete_title">Delete script?</string>
+    <string name="fk_script_delete_message">%1$s will be removed from your local scripts. This cannot be undone.</string>
+    <string name="fk_script_exported">Script exported</string>
+    <string name="fk_script_export_failed">Couldn\'t export script</string>
+    <string name="fk_script_copied_as_user">Saved a copy to user scripts</string>
+
+    <!-- Focused JavaScript Editor -->
+    <string name="fk_editor_save">Save</string>
+    <string name="fk_editor_unsaved">Unsaved changes</string>
+    <string name="fk_editor_saving">Saving…</string>
+    <string name="fk_editor_saved">Saved</string>
+    <string name="fk_editor_readonly">Bundled · Read-only</string>
+    <string name="fk_editor_save_failed">Couldn\'t save script. Your changes are still open.</string>
+    <string name="fk_editor_undo">Undo</string>
+    <string name="fk_editor_redo">Redo</string>
+    <string name="fk_editor_find">Find</string>
+    <string name="fk_editor_find_hint">Find in script</string>
+    <string name="fk_editor_snippets">Snippets</string>
+    <string name="fk_editor_cursor_pos">Ln %1$d, Col %2$d</string>
+    <string name="fk_editor_encoding">UTF-8 · JS</string>
+    <string name="fk_editor_leave_title">Unsaved changes</string>
+    <string name="fk_editor_leave_message">Save your changes before leaving the editor?</string>
+    <string name="fk_editor_discard">Discard changes</string>
+    <string name="fk_editor_keep_editing">Keep editing</string>
+    <string name="fk_editor_text_larger">Increase code size</string>
+    <string name="fk_editor_text_smaller">Decrease code size</string>
+    <string name="fk_editor_no_matches">No matches</string>
+    <string name="fk_editor_match_pos">%1$d of %2$d</string>
+    <string name="fk_editor_hint">// Write your Frida/JavaScript hook here…</string>
+</resources>

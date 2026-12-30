@@ -1,67 +1,122 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="?attr/selectableItemBackground"
-    android:gravity="center_vertical"
-    android:layoutDirection="ltr"
-    android:orientation="horizontal"
-    android:paddingTop="12dp"
-    android:paddingBottom="12dp">
-
-    <ImageView
-        android:id="@+id/scriptIcon"
-        android:layout_width="40dp"
-        android:layout_height="40dp"
-        android:contentDescription="@null"
-        android:src="@drawable/ic_description" />
+    android:background="@color/canvas"
+    android:orientation="vertical">
 
     <LinearLayout
-        android:layout_width="0dp"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginStart="14dp"
-        android:layout_weight="1"
-        android:orientation="vertical">
+        android:gravity="center_vertical"
+        android:minHeight="84dp"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp">
 
-        <TextView
-            android:id="@+id/scriptLabel"
-            android:layout_width="match_parent"
+        <LinearLayout
+            android:id="@+id/script_details"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:gravity="start"
-            android:maxLines="1"
-            android:textAlignment="viewStart"
-            android:textAppearance="?attr/textAppearanceTitleSmall"
-            android:textDirection="locale" />
+            android:layout_weight="1"
+            android:background="@drawable/fk_row_background"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:importantForAccessibility="yes"
+            android:minHeight="84dp"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="4dp"
+            android:paddingBottom="10dp">
 
-        <TextView
-            android:id="@+id/scriptPackage"
-            android:layout_width="match_parent"
+            <ImageView
+                android:id="@+id/scriptIcon"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_description" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/scriptLabel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:importantForAccessibility="no"
+                    android:maxLines="3"
+                    android:textAppearance="@style/TextAppearance.FKZG.Row" />
+
+                <TextView
+                    android:id="@+id/scriptPackage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:breakStrategy="simple"
+                    android:ellipsize="end"
+                    android:importantForAccessibility="no"
+                    android:maxLines="2"
+                    android:textAppearance="@style/TextAppearance.FKZG.Meta" />
+
+                <TextView
+                    android:id="@+id/scriptMeta"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:importantForAccessibility="no"
+                    android:textAppearance="@style/TextAppearance.FKZG.Meta"
+                    android:textColor="@color/text_tertiary" />
+
+                <TextView
+                    android:id="@+id/scriptState"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:importantForAccessibility="no"
+                    android:textAppearance="@style/TextAppearance.FKZG.Meta"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/scriptMore"
+            style="@style/Widget.FKZG.IconButton"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:contentDescription="@string/fk_script_details"
+            app:icon="@drawable/ic_more"
+            app:iconGravity="textStart"
+            app:iconPadding="0dp"
+            app:iconTint="@color/text_secondary" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/scriptSwitch"
+            android:layout_width="64dp"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:gravity="start"
-            android:maxLines="1"
-            android:textAlignment="viewStart"
-            android:textAppearance="?attr/textAppearanceBodySmall"
-            android:textDirection="locale" />
-
-        <TextView
-            android:id="@+id/scriptMeta"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:gravity="start"
-            android:textAlignment="viewStart"
-            android:textAppearance="?attr/textAppearanceLabelSmall"
-            android:textColor="?attr/colorPrimary"
-            android:textDirection="locale" />
-
+            android:layout_marginStart="4dp"
+            android:background="@drawable/fk_switch_focus"
+            android:gravity="center_vertical"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
+            app:thumbTint="@color/fk_switch_thumb"
+            app:trackDecorationTint="@color/fk_switch_track"
+            app:trackTint="@color/fk_switch_track" />
     </LinearLayout>
 
-    <com.google.android.material.materialswitch.MaterialSwitch
-        android:id="@+id/scriptSwitch"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="10dp" />
-
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginStart="64dp"
+        android:layout_marginEnd="16dp"
+        android:background="@color/stroke"
+        android:importantForAccessibility="no" />
 </LinearLayout>

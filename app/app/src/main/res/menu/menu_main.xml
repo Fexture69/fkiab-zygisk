@@ -2,29 +2,13 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
-        android:id="@+id/action_logs_retry"
-        android:icon="@drawable/ic_refresh"
-        android:title="Restart"
-        app:showAsAction="ifRoom" />
-    <item
-        android:id="@+id/action_autoscroll"
-        android:checkable="true"
-        android:icon="@drawable/ic_autoscroll"
-        android:title="Auto scroll"
-        app:showAsAction="ifRoom" />
-    <item
-        android:id="@+id/action_copy_logs"
-        android:icon="@drawable/ic_content_copy"
-        android:title="Copy Logs"
-        app:showAsAction="ifRoom" />
-    <item
         android:id="@+id/action_telegram"
         android:icon="@drawable/ic_telegram"
         android:title="Telegram"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="never" />
     <item
         android:id="@+id/action_github"
         android:icon="@drawable/ic_github"
         android:title="GitHub"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="never" />
 </menu>

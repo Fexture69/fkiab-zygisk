@@ -4,41 +4,254 @@
     android:id="@+id/editorRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/canvas"
     android:orientation="vertical">
 
-    <com.google.android.material.appbar.MaterialToolbar
-        android:id="@+id/editorToolbar"
+    <!-- 1. Focused top bar: Back, title/state, compact Save, overflow -->
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="?attr/actionBarSize"
-        app:navigationIcon="?attr/homeAsUpIndicator" />
+        android:layout_height="wrap_content"
+        android:background="@color/canvas"
+        android:gravity="center_vertical"
+        android:minHeight="56dp"
+        android:orientation="horizontal"
+        android:paddingEnd="4dp">
 
-    <com.google.android.material.textfield.TextInputLayout
+        <com.google.android.material.appbar.MaterialToolbar
+            android:id="@+id/editorToolbar"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="@color/canvas"
+            android:minHeight="56dp"
+            app:navigationIcon="?attr/homeAsUpIndicator"
+            app:navigationIconTint="@color/text_primary"
+            app:subtitleTextAppearance="@style/TextAppearance.FKZG.Meta"
+            app:subtitleTextColor="@color/text_secondary"
+            app:titleTextAppearance="@style/TextAppearance.FKZG.Title"
+            app:titleTextColor="@color/text_primary" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/editorSaveButton"
+            style="@style/Widget.FKZG.Button.Primary"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
+            android:enabled="false"
+            android:text="@string/fk_editor_save" />
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/stroke"
+        android:importantForAccessibility="no" />
+
+    <!-- 2. Compact editor action bar: Undo, Redo, Find, Snippets (or Save a copy in read-only) -->
+    <HorizontalScrollView
+        android:id="@+id/editorActionBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/canvas"
+        android:clipToPadding="false"
+        android:paddingStart="12dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="4dp"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/editorUndo"
+                style="@style/Widget.FKZG.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/fk_editor_undo"
+                android:enabled="false"
+                android:text="@string/fk_editor_undo"
+                app:icon="@drawable/ic_undo"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconTint="@color/fk_button_text" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/editorRedo"
+                style="@style/Widget.FKZG.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:contentDescription="@string/fk_editor_redo"
+                android:enabled="false"
+                android:text="@string/fk_editor_redo"
+                app:icon="@drawable/ic_redo"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconTint="@color/fk_button_text" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/editorFind"
+                style="@style/Widget.FKZG.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="@string/fk_editor_find"
+                app:icon="@drawable/ic_search"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconTint="@color/fk_button_text" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/editorSnippets"
+                style="@style/Widget.FKZG.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="@string/fk_editor_snippets"
+                app:icon="@drawable/ic_code"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconTint="@color/fk_button_text" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/editorSaveCopyBar"
+                style="@style/Widget.FKZG.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="@string/fk_script_save_copy"
+                android:visibility="gone" />
+        </LinearLayout>
+    </HorizontalScrollView>
+
+    <!-- Collapsible inline Find bar -->
+    <LinearLayout
+        android:id="@+id/editorFindBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/elevated"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <EditText
+            android:id="@+id/editorFindInput"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="@drawable/fk_surface_panel"
+            android:hint="@string/fk_editor_find_hint"
+            android:imeOptions="actionSearch"
+            android:importantForAutofill="no"
+            android:inputType="text"
+            android:maxLines="1"
+            android:minHeight="48dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textAppearance="@style/TextAppearance.FKZG.Body"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_tertiary" />
+
+        <TextView
+            android:id="@+id/editorFindCount"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:textAppearance="@style/TextAppearance.FKZG.Meta" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/editorFindPrev"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Prev" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/editorFindNext"
+            style="@style/Widget.FKZG.Button"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="Next" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/editorFindClose"
+            style="@style/Widget.FKZG.IconButton"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:contentDescription="Close find"
+            app:icon="@drawable/ic_close"
+            app:iconGravity="textStart"
+            app:iconPadding="0dp" />
+    </LinearLayout>
+
+    <!-- 3. Full-height code editor -->
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginStart="12dp"
+        android:layout_marginTop="4dp"
         android:layout_marginEnd="12dp"
-        android:layout_marginBottom="12dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:background="@drawable/fk_surface_panel">
 
-        <com.google.android.material.textfield.TextInputEditText
+        <fg.CodeEditText
             android:id="@+id/editorInput"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:fontFamily="monospace"
+            android:background="@color/editor_surface"
             android:gravity="top|start"
+            android:hint="@string/fk_editor_hint"
             android:inputType="textMultiLine|textNoSuggestions|textVisiblePassword"
-            android:scrollbars="horizontal"
+            android:layoutDirection="ltr"
+            android:padding="12dp"
+            android:scrollbars="horizontal|vertical"
             android:scrollHorizontally="true"
-            android:textSize="12sp" />
-    </com.google.android.material.textfield.TextInputLayout>
+            android:textAppearance="@style/TextAppearance.FKZG.Editor"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_tertiary"
+            android:textDirection="ltr" />
+    </FrameLayout>
 
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/editorSaveButton"
+    <!-- 4. Bottom cursor-position & encoding status strip -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginStart="12dp"
-        android:layout_marginEnd="12dp"
-        android:layout_marginBottom="12dp"
-        android:text="Save" />
+        android:background="@color/canvas"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/editorCursorPos"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="monospace"
+            android:text="Ln 1, Col 1"
+            android:textAppearance="@style/TextAppearance.FKZG.Meta" />
+
+        <TextView
+            android:id="@+id/editorEncoding"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:fontFamily="monospace"
+            android:text="@string/fk_editor_encoding"
+            android:textAppearance="@style/TextAppearance.FKZG.Meta" />
+    </LinearLayout>
 
 </LinearLayout>

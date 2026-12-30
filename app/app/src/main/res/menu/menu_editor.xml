@@ -2,8 +2,23 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_save_copy"
+        android:title="@string/fk_script_save_copy"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_export_script"
+        android:title="@string/fk_script_export"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_code_larger"
+        android:title="@string/fk_editor_text_larger"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_code_smaller"
+        android:title="@string/fk_editor_text_smaller"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_revert"
-        android:icon="@drawable/ic_delete"
-        android:title="Delete"
-        app:showAsAction="ifRoom" />
+        android:title="@string/fk_script_delete"
+        app:showAsAction="never" />
 </menu>

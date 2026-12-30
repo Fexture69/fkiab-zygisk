@@ -13,15 +13,17 @@ import com.fkiab.zygisk.userScriptJs
 /**
  * What the two pages of this app show: the apps the Scope page can put on the module's allowlist
  * and the script files the Scripts page lists. Both are read from the device each time the app
- * looks at them, nothing about them is kept between one look and the next.
+ * looks at them.
  */
 
 /** One app the Scope page offers. */
 data class ScopeRow(
     val packageName: String,
     val label: String,
-    // the module may run inside this app: its name sits on the allowlist
+    // Committed allowlist state: the module may run inside this app.
     val inScope: Boolean,
+    // Whether the package is currently installed on the device.
+    val isInstalled: Boolean = true,
 )
 
 /** One script file the module has, on the bundled or the user side. */
@@ -42,6 +44,9 @@ data class ScriptRow(
     val url: String?,
 )
 
+/** Stable unique key for script state maps. */
+fun ScriptRow.scriptKey(): String = "$kind:$packageName"
+
 /** The bundled `global.js`: the runtime needs it first, so its row pins to the bottom. */
 fun ScriptRow.isGlobalScript(): Boolean = kind == bundled() && packageName == global()
 
@@ -58,6 +63,16 @@ fun launcherApps(context: Context): List<String> {
     return context.packageManager.queryIntentActivities(launchable, 0).mapNotNull { entry ->
         entry.activityInfo?.packageName
     }.filter { it != comFkiabZygisk() }.distinct()
+}
+
+/** Whether a package is currently installed on the device. */
+fun isAppInstalled(context: Context, packageName: String): Boolean {
+    return try {
+        context.packageManager.getApplicationInfo(packageName, 0)
+        true
+    } catch (_: Exception) {
+        false
+    }
 }
 
 /** Row label: the app's own name when it is installed, its package name otherwise. */
@@ -101,4 +116,35 @@ fun scriptChoices(context: Context, packages: List<String>): List<AppChoice> {
         .sortedBy { it.label.lowercase() }
 
     return listOf(AppChoice(label = userScriptJs(), packageName = user_script())) + rest
+}
+
+/**
+ * Extracts a lowercase host from an http/https URL, or null for any other scheme
+ * (such as `intent:`, `file:`, `javascript:`, `tel:`) or malformed/hostless URI.
+ */
+internal fun safeHttpHost(url: String): String? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = try {
+        java.net.URI(trimmed)
+    } catch (_: Exception) {
+        return null
+    }
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    return host
+}
+
+/** Whether a script `// url:` header is a valid http/https web address. */
+internal fun isSafeHttpUrl(url: String): Boolean = safeHttpHost(url) != null
+
+/**
+ * Compares a normalized hostname against a domain on DNS label boundaries,
+ * so `evilgithub.com` never matches `github.com`.
+ */
+internal fun hostMatches(host: String, domain: String): Boolean {
+    val h = host.lowercase()
+    val d = domain.lowercase()
+    return h == d || h.endsWith(".$d")
 }
