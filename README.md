@@ -15,14 +15,26 @@ module were not installed.
 
 ## Companion app (FK-ZG)
 
-The module installs its own app, as root, no adb. Three pages:
+The module installs its own app, as root, no adb. Three pages, each keeping
+its state (filter, pause, scroll anchor) when the phone rotates or the app is
+recreated:
 
 - **Scope** — toggle apps in and out of the module's reach. A change takes
-  effect at the app's next launch: no reboot. A row tap also offers
-  Force Stop / Launch for that app.
-- **Scripts** — every script, bundled or yours, in one list: toggle it,
-  edit it, or write your own in the built-in editor.
-- **Log** — the module's own log, live.
+  effect at the app's next launch: no reboot. Search and sort cover the
+  installed list, selected apps are counted, and a row opens a bottom sheet
+  with that app's header plus Force Stop / Launch.
+- **Scripts** — every script, bundled or yours, grouped by ownership in one
+  list: toggle it, open its details, edit it, or write your own in the
+  built-in editor (find/replace, snippets, undo, unsaved-changes guard).
+- **Output** — the module's log as a diagnostic console: lines grouped by
+  process session, coloured severity labels, All / JS / Errors filters,
+  pause and resume, copy and export. Display pauses without stopping
+  collection, and a "new events" button appears when output arrives while
+  you are reading history.
+
+A configuration state is never shown as proof that a target is running: the
+status panel reports what was observed, and an app that has produced no
+event is shown as unverified rather than stopped.
 
 ## Scripts
 
@@ -90,7 +102,50 @@ frida-gum (QuickJS) executes the scripts in the target process, DexKit
 finds obfuscated classes and methods at runtime, and lsplant + Dobby hook
 ART methods — all in one stripped native library. Release builds are
 silent by design: the module's own logging is compiled out, and only your
-scripts' `console.log` stays visible, on the app's Log page.
+scripts' `console.log` stays visible, on the app's Output page.
+
+## What this fork changes
+
+This tree is `Fexture69/fkiab-zygisk`, built on `staleroot/fkiab-zygisk`.
+Everything below is on top of that upstream.
+
+### Scripting (Java bridge)
+
+- **Java exceptions reach the script.** A method, constructor, field read or
+  array read that throws raises a JS `JavaException` with `javaClass`,
+  `message` and `$h` (the Throwable) instead of quietly returning `null`.
+  Hook bodies keep their own contract: a throw inside `.implementation` is
+  logged and the original method runs.
+- **`Java.array(...)` behaves like an array:** `arr.length`, `arr[i]` and
+  `arr[i] = x` work for object and primitive component types, and an
+  out-of-range index throws `ArrayIndexOutOfBoundsException`.
+- **`obj.$super.method(...)`** calls the superclass implementation
+  non-virtually, one generation at a time (`C extends B extends A` reaches
+  `B`, never `A`). `.overload(...)` works there too, including
+  `.implementation` and `.unhook()`.
+- `sigArgs` rejects a malformed signature immediately instead of scanning
+  past its end, and instance fields are reachable from the class wrapper the
+  way frida exposes them.
+
+### Native core
+
+- Fixed a class-loading lock inversion that could deadlock the app inside a
+  hooked method, a signature-parser overrun, and a hook-install race where a
+  hook could fire before its backup method was published.
+- `atexit` off-by-one, fail-closed `config.json` parsing (a malformed config
+  no longer silently falls back to "enabled"), ABX `packages.xml` handling
+  and a worker-thread fix.
+- QuickJS stack limit raised, and gum startup ordering made explicit.
+
+### Companion app
+
+- The FKZG redesign described above (Output console, Scope package rows,
+  editor document state) and the M3 palette/theme mapping it needs.
+- Script names are validated before being joined into a path that a root
+  shell writes or deletes, so `../` cannot escape the module tree.
+- Reading a file as root is restricted to the module's own tree.
+- URL launches only accept `http`/`https`, so a script's `// url:` header
+  cannot reach `ACTION_VIEW` with an `intent:` or `file:` scheme.
 
 ## Building
 
