@@ -1,0 +1,64 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+fkiab-zygisk is licensed under the MIT License (see LICENSE).
+It incorporates or links against the following third-party components:
+
+------------------------------------------------------------------------
+1. frida-gum (external/gumjs)
+------------------------------------------------------------------------
+Repository: https://github.com/staleroot/frida-gum
+Upstream:   https://github.com/frida/frida-gum
+License:    wxWindows Library Licence, Version 3.1 (GNU LGPL v2+ with
+            wxWindows binary-distribution exception; includes portions
+            from Mozilla source-map under the BSD-3-Clause License)
+
+------------------------------------------------------------------------
+2. LSPlant (external/lsplant)
+------------------------------------------------------------------------
+Source:     https://github.com/staleroot/LSPlant
+Upstream:   https://github.com/LSPosed/LSPlant
+Copyright:  Copyright (C) 2022 LSPosed
+License:    GNU Lesser General Public License, Version 3.0 (GNU LGPL-3.0)
+
+In accordance with the GNU LGPL-3.0, the complete corresponding source
+code for the modified version of LSPlant used by this project is
+available at: https://github.com/staleroot/LSPlant
+
+------------------------------------------------------------------------
+3. Dobby (external/dobby)
+------------------------------------------------------------------------
+Repository: https://github.com/staleroot/Dobby
+Upstream:   https://github.com/jmpews/Dobby
+License:    Apache License, Version 2.0 (Apache-2.0)
+
+------------------------------------------------------------------------
+4. xDL (external/xdl, jni/xdl)
+------------------------------------------------------------------------
+Repository: https://github.com/hexhacking/xDL
+Copyright:  Copyright (c) 2020-2024 HexHacking Team
+License:    MIT License
+
+------------------------------------------------------------------------
+5. DexKit (helper / libdexkit.so)
+------------------------------------------------------------------------
+Repository: https://github.com/luckypray/DexKit
+License:    GNU Lesser General Public License, Version 3.0 (GNU LGPL-3.0)
+
+------------------------------------------------------------------------
+6. QuickJS (embedded via frida-gum)
+------------------------------------------------------------------------
+Homepage:   https://bellard.org/quickjs/
+License:    MIT License
+
+------------------------------------------------------------------------
+7. RapidJSON (jni/include/rapidjson)
+------------------------------------------------------------------------
+Repository: https://github.com/Tencent/rapidjson
+Copyright:  Copyright (C) 2015 THL A29 Limited, a Tencent company, and Milo Yip
+License:    MIT License
+
+------------------------------------------------------------------------
+8. frida-il2cpp-bridge (scripts)
+------------------------------------------------------------------------
+Repository: https://github.com/vfsfitvnm/frida-il2cpp-bridge
+License:    MIT License

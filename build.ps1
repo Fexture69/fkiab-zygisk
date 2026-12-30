@@ -1,4 +1,4 @@
-# build.ps1 -- builds fkiab-zygisk zygisk module (arm64 + armv7, both real)
+﻿# build.ps1 -- builds fkiab-zygisk zygisk module (arm64 + armv7, both real)
 # Default: DEBUG build (logcat under the config's tag_native/tag_js + the
 # config's per-app debug log file live, install.sh for adb flow).
 # -Release: logging compiled out of the binary; packages out\fkiab-zygisk-<v>.zip
@@ -242,12 +242,13 @@ $subPins = @(
     @('external\xdl',                        '1e0b6254165a2ddcbd32f77a371700c69155acf8', ''),
     @('external\lsplant',                    '4cefa241d5911cccba66eda4f140a19f6c928b24', ''),
     @('external\lsplant\lsplant\src\main\jni\external\dex_builder',
-                                              '9b12f9050edc4106baa4bc9f22b977ea15f9f2b1', 'external\lsplant'),
+                                              '9b12f9050edc4106baa4bc9f22b977ea15f9f2b1|7ee98fa61234276f67de191874b6544abe2814dd', 'external\lsplant'),
     @('external\lsplant\lsplant\src\main\jni\external\dex_builder\external\parallel_hashmap',
                                               '0cd57d29a959256ed66b2afdd1009928fc625d09', 'external\lsplant\lsplant\src\main\jni\external\dex_builder')
 )
 foreach ($s in $subPins) {
     $abs = Join-Path $ROOT $s[0]
+    $allowedPins = $s[1].Split('|')
     if (-not (Test-Path (Join-Path $abs '.git'))) {
         if ($s[2]) {  # nested: init from inside the parent submodule, path relative to it
             $r = GitCmd (Join-Path $ROOT $s[2]) "submodule update --init --quiet -- $($s[0].Substring($s[2].Length + 1))"
@@ -257,9 +258,13 @@ foreach ($s in $subPins) {
         if ($r.Code -ne 0) { throw "submodule init failed: $($s[0])`n$($r.Out)`n(run 'git submodule update --init --recursive' manually?)" }
     }
     $head = (GitCmd $abs 'rev-parse HEAD').Out
-    if (-not $head.StartsWith($s[1])) {
-        $r = GitCmd $abs "checkout --quiet --force $($s[1])"
-        if ($r.Code -ne 0) { throw "submodule checkout failed: $($s[0]) -> $($s[1])`n$($r.Out)" }
+    $matched = $false
+    foreach ($pin in $allowedPins) {
+        if ($head.StartsWith($pin)) { $matched = $true; break }
+    }
+    if (-not $matched) {
+        $r = GitCmd $abs "checkout --quiet --force $($allowedPins[0])"
+        if ($r.Code -ne 0) { throw "submodule checkout failed: $($s[0]) -> $($allowedPins[0])`n$($r.Out)" }
     }
 }
 Write-Host "submodules pinned at fixed revisions"
@@ -289,6 +294,7 @@ Write-Host "=== CMake configure (FKIAB_DEBUG=$logFlag) ==="
 Remove-Item -Recurse -Force $BUILD -ErrorAction SilentlyContinue
 Invoke-Tool 'cmake configure' -Argv @($CMAKE, '-S', $ROOT, '-B', $BUILD,
     '-G', 'Ninja',
+    '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
     "-DCMAKE_TOOLCHAIN_FILE=$NDK\build\cmake\android.toolchain.cmake",
     '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-26',
     '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_MAKE_PROGRAM=$NINJA",
@@ -355,7 +361,13 @@ $patchTable = @(
 # WSL source paths baked into the devkit (.a) -- replaced with an equal-length
 # neutral prefix. Covers the original frida checkout as well as a devkit built
 # from this repo's gumjs submodule (path padded/truncated to equal length).
-foreach ($src in @('/mnt/d/projects/frida/', '/mnt/d/projects/fkiab-zygisk/external/gumjs')) {
+$wslSrcPaths = @('/mnt/d/projects/frida/', '/mnt/d/projects/fkiab-zygisk/external/gumjs')
+if ($ROOT -match '^([A-Za-z]):\\(.*)$') {
+    $wslRoot = '/mnt/' + $Matches[1].ToLower() + '/' + $Matches[2].Replace('\', '/')
+    $wslGum = "$wslRoot/external/gumjs"
+    if ($wslSrcPaths -notcontains $wslGum) { $wslSrcPaths += $wslGum }
+}
+foreach ($src in $wslSrcPaths) {
     $to = '/apex/com.android.art/'
     while ($to.Length -lt $src.Length) { $to = $to.TrimEnd('/') + '/a' }
     $patchTable += , @($src, $to.Substring(0, $src.Length))
@@ -373,6 +385,7 @@ Write-Host "=== CMake configure (armeabi-v7a, FKIAB_DEBUG=$logFlag) ==="
 Remove-Item -Recurse -Force $BUILD32 -ErrorAction SilentlyContinue
 Invoke-Tool 'cmake configure (v7a)' -Argv @($CMAKE, '-S', $ROOT, '-B', $BUILD32,
     '-G', 'Ninja',
+    '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
     "-DCMAKE_TOOLCHAIN_FILE=$NDK\build\cmake\android.toolchain.cmake",
     '-DANDROID_ABI=armeabi-v7a', '-DANDROID_PLATFORM=android-26',
     '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_MAKE_PROGRAM=$NINJA",

@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  companion-app:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run unit tests and build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+  scripts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scripts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+
+      - name: Install dependencies and compile scripts
+        run: npm ci && node build.js
+
+  native-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and run native unit tests
+        run: |
+          g++ -std=c++20 -Wall -Wextra -Wno-deprecated-declarations -Ijni -Ijni/include -Itests/stubs \
+            tests/test_native_core.cpp jni/config.cpp -o /tmp/test_native_core
+          /tmp/test_native_core
+
+          g++ -std=c++20 -Wall -Wextra -D__cxa_atexit=test_cxa_atexit -D__cxa_finalize=test_cxa_finalize \
+            jni/atexit.cpp tests/test_atexit.cpp -o /tmp/test_atexit
+          /tmp/test_atexit
+
+          g++ -std=c++20 -Wall -Wextra -Ijni -Itests/stubs \
+            tests/test_sysapp.cpp jni/sysapp.cpp -o /tmp/test_sysapp
+          /tmp/test_sysapp

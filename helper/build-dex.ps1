@@ -1,4 +1,4 @@
-# build-dex.ps1 — compiles helper Java classes → helper.dex → helper_dex.h
+﻿# build-dex.ps1 — compiles helper Java classes → helper.dex → helper_dex.h
 $ErrorActionPreference = 'Stop'
 
 $ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -23,7 +23,7 @@ Remove-Item -Recurse -Force $CLASSES, $OUT -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $CLASSES, $OUT | Out-Null
 
 # Compile
-$javaFiles = Get-ChildItem "$JAVA_SRC" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+$javaFiles = Get-ChildItem "$JAVA_SRC" -Recurse -Filter *.java | ForEach-Object { "`"$($_.FullName)`"" }
 $cpParts = @($ANDROID_JAR)
 foreach ($j in @($DEXKIT_JAR, $KT_STDLIB, $FLATBUFFERS)) {
     if (Test-Path $j) { $cpParts += $j } else { Write-Warning "compile classpath missing: $j" }
@@ -37,7 +37,7 @@ if ($LASTEXITCODE -ne 0) { throw "javac failed: $javacOut" }
 Write-Host "javac OK: $($javaFiles.Count) files"
 
 # DEX
-$classFiles = Get-ChildItem $CLASSES -Recurse -Filter *.class | ForEach-Object { $_.FullName }
+$classFiles = Get-ChildItem $CLASSES -Recurse -Filter *.class | ForEach-Object { "`"$($_.FullName)`"" }
 # d8.bat is a wrapper — call it via cmd
 & cmd /c "`"$D8`" --min-api 26 --output `"$OUT`" $($classFiles -join ' ')"
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
