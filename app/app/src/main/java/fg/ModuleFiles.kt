@@ -228,6 +228,9 @@ fun startSu(): String {
             suShell = shell
             rootAccessAllowed()
         } else {
+            // The probe failed: this shell (and the su process behind it) is
+            // useless, so let it go instead of dropping it on the floor.
+            shell.close()
             rootAccessDenied()
         }
     }

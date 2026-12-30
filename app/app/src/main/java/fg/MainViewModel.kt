@@ -309,8 +309,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             try {
+                // Byte offset of the next unread byte in the log file.
                 var read = 0L
-                var pending = ""
 
                 while (isActive) {
                     delay(POLL_INTERVAL_MS)
@@ -320,12 +320,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (fresh.text.isEmpty()) continue
 
-                    read += fresh.text.length - 1
+                    // tail -c takes BYTES, while String.length counts UTF-16
+                    // units: advancing by text.length drifts one byte per extra
+                    // UTF-8 byte (an accented char, an emoji) and then re-reads
+                    // lines that were already shown. Count the bytes actually
+                    // consumed, and stop at the last complete line: the
+                    // trailing partial one is simply not consumed, so the next
+                    // poll reads it again from the same offset (no duplication,
+                    // and a character split across polls is never decoded as
+                    // garbage).
+                    val cut = fresh.text.lastIndexOf('\n')
+                    if (cut < 0) {
+                        // One line longer than the whole chunk: never advance
+                        // would stall forever, so flush it as-is past a limit.
+                        if (fresh.text.length > MAX_PARTIAL_LINE) {
+                            addLogs(listOf(fresh.text))
+                            read += fresh.text.toByteArray(Charsets.UTF_8).size
+                        }
+                        continue
+                    }
+                    val complete = fresh.text.substring(0, cut)
+                    read += complete.toByteArray(Charsets.UTF_8).size + 1  // + the newline
 
-                    val lines = (pending + fresh.text).split(newline())
-                    pending = lines.last()
-                    val whole = lines.dropLast(1).filter { it.isNotEmpty() }
-
+                    val whole = complete.split('\n').filter { it.isNotEmpty() }
                     if (whole.isNotEmpty()) {
                         addLogs(whole)
                     }
@@ -684,5 +701,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val POLL_INTERVAL_MS = 250L
+        // A single log line longer than this is flushed even without a
+        // newline, so a pathological line cannot stall the stream forever.
+        private const val MAX_PARTIAL_LINE = 256 * 1024
     }
 }

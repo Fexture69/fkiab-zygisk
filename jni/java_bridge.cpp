@@ -1095,6 +1095,9 @@ static jvalue call_parsed(JNIEnv *env, CallKind kind, jobject objOrCls,
         env->ExceptionClear();
         flog("JB_call: method %s%s not found\n", name, sig);
         delete[] jargs;
+        // targetCls is a fresh local ref for virtual calls; the success path
+        // deletes it below, so this early return has to as well.
+        if (kind == CALL_VIRTUAL) env->DeleteLocalRef(targetCls);
         return result;
     }
 
