@@ -8,8 +8,11 @@
 #include <cstdio>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "gum_runner.h"
 #include "helper_dex.h"
 #include "inject.h"
+#include "json_util.h"
 #include "log.h"
 #include "lsplant_init.h"
 #include "project_paths.h"
@@ -40,12 +44,24 @@ static jobject g_appClassLoader = nullptr;  // global ref
 static jobject g_bridgeClassLoader = nullptr;  // global ref
 static std::mutex g_mutex;
 
-static constexpr int kMaxHooks = 64;
+static constexpr int kMaxHooks = 256;
 
-struct HookSlot {
-    std::atomic<bool> installed{false};
+// Negative returns from the JB_hook*() entry points. bridge.js turns these
+// into a readable error message instead of one blanket "hook install failed".
+static constexpr int kHookErrTarget = -1;    // bad args, or method/ctor not resolvable
+static constexpr int kHookErrNotReady = -2;  // helper or LSPlant runtime unavailable
+static constexpr int kHookErrNoSlots = -3;   // slot table exhausted
+static constexpr int kHookErrCallback = -4;  // hooker callback method missing/alloc fail
+static constexpr int kHookErrAlloc = -5;     // hooker object allocation failed
+static constexpr int kHookErrRuntime = -6;   // lsplant::Hook returned no backup
+
+static JNIEnv *get_env();
+
+// Immutable hook state owned by shared_ptr so in-flight callbacks and
+// JB_callOriginal() keep JNI global refs alive even if another thread (or the
+// hook itself) calls JB_unhook() concurrently.
+struct HookEntry {
     std::atomic<int> call_count{0};
-    bool reserved = false;  // guarded by g_mutex; slot allocated but not live
     bool is_static = false;
     char ret_type = 'V';
     std::string sig;
@@ -57,10 +73,60 @@ struct HookSlot {
     // logic lives in helper dex, this just forwards the invocation to it.
     jobject cb_obj = nullptr;  // global
     jmethodID cb_mid = nullptr;
+
+    // Publish latch. The slot is visible to onCall from the instant lsplant
+    // makes the trampoline live, but entry->backup and Hooker.backup are only
+    // known after lsplant::Hook returns. onCall waits here so a hook that
+    // fires during installation runs the ORIGINAL instead of falling into
+    // Hooker.callback's "backup still null" default (which silently returns
+    // null/0 to the app). See mark_install_done / Hooker_onCall.
+    //
+    // `ready` is atomic with release/acquire so the plain backup/target fields
+    // written by mark_install_done are safely published to any thread that
+    // observes ready == true.
+    std::mutex ready_mutex;
+    std::condition_variable ready_cv;
+    std::atomic<bool> ready{false};
+    std::thread::id installer;
+
+    ~HookEntry() {
+        JNIEnv *env = get_env();
+        if (!env) return;
+        if (backup) env->DeleteGlobalRef(backup);
+        if (target) env->DeleteGlobalRef(target);
+        if (cb_obj) env->DeleteGlobalRef(cb_obj);
+    }
+};
+
+struct HookSlot {
+    // Both fields guarded by g_mutex.
+    std::shared_ptr<HookEntry> entry;
+    bool reserved = false;
 };
 
 static HookSlot g_slots[kMaxHooks];
 
+static std::shared_ptr<HookEntry> acquire_hook_entry(int hookId) {
+    if (hookId < 0 || hookId >= kMaxHooks) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_slots[hookId].entry;
+}
+
+// Release anyone waiting on this entry's install latch. Safe to call more than
+// once and safe after HookEntry is otherwise complete: it only touches the
+// latch fields, which live for as long as the entry does.
+static void mark_install_done(const std::shared_ptr<HookEntry> &entry,
+                              jobject backup, jobject target) {
+    {
+        std::lock_guard<std::mutex> lock(entry->ready_mutex);
+        if (backup) entry->backup = backup;
+        if (target) entry->target = target;
+        // Release-store: everything above is visible to a thread that loads
+        // ready == true.
+        entry->ready.store(true, std::memory_order_release);
+    }
+    entry->ready_cv.notify_all();
+}
 // ---- Global ref tracking ----
 static std::vector<jobject> g_global_refs;
 
@@ -76,6 +142,7 @@ static jmethodID g_hooker_ctor = nullptr;
 static jfieldID g_hooker_backup_fid = nullptr;
 static jfieldID g_hooker_id_fid = nullptr;
 static jfieldID g_hooker_static_fid = nullptr;
+static jfieldID g_hooker_ret_fid = nullptr;  // optional: char returnType on Hooker
 static jmethodID g_method_invoke = nullptr;  // java.lang.reflect.Method.invoke
 
 // Cached boot-class method IDs for resolution (stable for process lifetime).
@@ -123,36 +190,28 @@ static bool release_if_tracked(jobject global) {
 // Signature parser
 // =====================================================================
 
+// Counts the declared arguments of a JNI signature and records the return
+// type char. Deliberately thin: it delegates to fkiab::parse_sig_arg_types
+// (json_util.h), which is the one signature walker in this tree that is
+// bounds-checked. The previous hand-rolled walker advanced past the
+// terminator on a truncated signature (`p++; ret_type = *p;` read one byte
+// past the buffer) and had no way to report an unterminated `L...;`.
 struct SigParser {
-    const char *p;
-    int num_args;
-    char ret_type;
-
-    void skip_object() {
-        while (*p && *p != ';') p++;
-        if (*p == ';') p++;
-    }
+    int num_args = 0;
+    char ret_type = 'V';
+    // Per-position JNI type chars, filled by parse(). The varargs callers below
+    // walk this instead of re-reading the signature string, so there is exactly
+    // one place that decides where one argument ends and the next begins.
+    std::vector<char> types;
 
     bool parse(const char *sig) {
-        p = sig;
-        if (*p != '(') return false;
-        p++;
         num_args = 0;
-        while (*p && *p != ')') {
-            char t = *p;
-            if (t == 'L') { skip_object(); }
-            else if (t == '[') {
-                p++;
-                if (*p == 'L') skip_object();
-                else p++;
-            } else {
-                p++;
-            }
-            num_args++;
-        }
-        if (*p != ')') return false;
-        p++;
-        ret_type = *p;
+        ret_type = 'V';
+        types.clear();
+        char rt = 0;
+        if (!fkiab::parse_sig_arg_types(sig, types, &rt)) return false;
+        num_args = static_cast<int>(types.size());
+        ret_type = rt;
         return true;
     }
 };
@@ -161,34 +220,67 @@ struct SigParser {
 // Class finding
 // =====================================================================
 
-jclass JB_findClass(const char *dotName) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_class_cache.find(dotName);
-    if (it != g_class_cache.end()) return it->second;
+// The class cache has its own lock and is NEVER held across a call into the
+// VM. Class.forName is a full class load: it takes ART locks, and the caller
+// is usually a hook callback that already holds gum's JS mutex. Holding
+// g_mutex across it inverted lock order against the weak-ref finaliser path
+// (JS mutex -> jb_release -> g_mutex) and could deadlock the app inside a
+// hooked method.
+static std::mutex g_class_mutex;
 
-    JNIEnv *env = get_env();
+// One in-flight resolution per class name, so two threads that miss the cache
+// at the same time don't both call forName and don't mint two global refs.
+struct ClassInFlight {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    jclass result = nullptr;
+    std::thread::id owner;
+};
+static std::unordered_map<std::string, std::shared_ptr<ClassInFlight>> g_class_inflight;
+
+// Resolve dotName through the loader chain. Called with no lock held.
+// Returns a NEW global ref, or nullptr.
+static jclass resolve_class_uncached(JNIEnv *env, const char *dotName) {
+    // Snapshot the loaders under the lock, then release it before touching the
+    // VM. Both fields are written once during startup.
+    jobject primary = nullptr;
+    jobject fallback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        primary = g_bridgeClassLoader ? g_bridgeClassLoader : g_appClassLoader;
+        fallback = g_appClassLoader;
+    }
+    if (!primary) return nullptr;
+
     // Prefer the helper loader: its parent chain includes the app loader, so
     // everything the app loader sees still resolves (same classes, delegation
     // finds them), plus dexkit/query/result classes the app loader cannot.
-    jobject loader = g_bridgeClassLoader ? g_bridgeClassLoader : g_appClassLoader;
-    if (!env || !loader) return nullptr;
-
     jclass classCls = env->FindClass("java/lang/Class");
+    if (!classCls) {
+        env->ExceptionClear();
+        return nullptr;
+    }
     jmethodID forName = env->GetStaticMethodID(classCls, "forName",
         "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+    if (!forName) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(classCls);
+        return nullptr;
+    }
     jstring jname = env->NewStringUTF(dotName);
     jclass result = (jclass)env->CallStaticObjectMethod(classCls, forName,
-        jname, JNI_FALSE, loader);
+        jname, JNI_FALSE, primary);
     if (env->ExceptionCheck() || !result) {
         env->ExceptionClear();
         result = nullptr;
         // The helper chain created at specialize time is rooted at boot (the
         // app loader does not exist yet) -- it cannot see app classes. Retry
         // directly with the app loader once discovery/JB_init has set it.
-        if (g_appClassLoader && loader != g_appClassLoader) {
+        if (fallback && primary != fallback) {
             vlog("JB_findClass: retry %s via app loader\n", dotName);
             result = (jclass)env->CallStaticObjectMethod(classCls, forName,
-                jname, JNI_FALSE, g_appClassLoader);
+                jname, JNI_FALSE, fallback);
             if (env->ExceptionCheck() || !result) {
                 env->ExceptionClear();
                 result = nullptr;
@@ -196,13 +288,74 @@ jclass JB_findClass(const char *dotName) {
         }
     }
     env->DeleteLocalRef(jname);
-    if (!result) {
+    env->DeleteLocalRef(classCls);
+    if (!result) return nullptr;
+
+    jclass global = (jclass)env->NewGlobalRef(result);
+    env->DeleteLocalRef(result);
+    return global;
+}
+
+jclass JB_findClass(const char *dotName) {
+    if (!dotName) return nullptr;
+
+    JNIEnv *env = get_env();
+    if (!env) return nullptr;
+
+    std::shared_ptr<ClassInFlight> wait_for;
+    {
+        std::lock_guard<std::mutex> lock(g_class_mutex);
+        auto it = g_class_cache.find(dotName);
+        if (it != g_class_cache.end()) return it->second;
+
+        auto inflight = g_class_inflight.find(dotName);
+        if (inflight != g_class_inflight.end()) {
+            // Someone else is already resolving this name. Wait for them
+            // unless we are that someone (re-entrant resolution would deadlock
+            // waiting on ourselves), in which case just resolve directly.
+            if (inflight->second->owner != std::this_thread::get_id()) {
+                wait_for = inflight->second;
+            }
+        } else {
+            auto entry = std::make_shared<ClassInFlight>();
+            entry->owner = std::this_thread::get_id();
+            g_class_inflight.emplace(dotName, entry);
+        }
+    }
+
+    if (wait_for) {
+        std::unique_lock<std::mutex> lock(wait_for->mutex);
+        wait_for->cv.wait(lock, [&] { return wait_for->done; });
+        return wait_for->result;
+    }
+
+    // We are the resolver for this name. No lock is held here.
+    jclass global = resolve_class_uncached(env, dotName);
+
+    {
+        std::lock_guard<std::mutex> lock(g_class_mutex);
+        if (global) {
+            auto inserted = g_class_cache.emplace(dotName, global);
+            if (!inserted.second) {
+                // Lost a race to an identical resolution; keep the first.
+                global = inserted.first->second;
+            }
+        }
+        auto inflight = g_class_inflight.find(dotName);
+        if (inflight != g_class_inflight.end()) {
+            std::lock_guard<std::mutex> done_lock(inflight->second->mutex);
+            inflight->second->result = global;
+            inflight->second->done = true;
+            inflight->second->cv.notify_all();
+            // Erase only after waking waiters; they hold their own shared_ptr.
+            g_class_inflight.erase(inflight);
+        }
+    }
+
+    if (!global) {
         flog("JB_findClass: %s not found\n", dotName);
         return nullptr;
     }
-    jclass global = (jclass)env->NewGlobalRef(result);
-    env->DeleteLocalRef(result);
-    g_class_cache[dotName] = global;
     flog("JB_findClass: %s -> %p\n", dotName, global);
     return global;
 }
@@ -268,7 +421,10 @@ static jobject resolve_declared(JNIEnv *env, jclass cls, const char *name,
             jstring jmn = (jstring)env->CallObjectMethod(m, g_mgetName);
             const char *mn = jmn ? env->GetStringUTFChars(jmn, nullptr) : nullptr;
             bool name_ok = mn && strcmp(mn, name) == 0;
-            if (mn) env->ReleaseStringUTFChars(jmn, mn);
+            if (jmn) {
+                if (mn) env->ReleaseStringUTFChars(jmn, mn);
+                env->DeleteLocalRef(jmn);
+            }
             if (!name_ok) { env->DeleteLocalRef(m); continue; }
             vlog("resolve_declared: name match at i=%d m=%p\n", (int)i, (void *)m);
 
@@ -340,35 +496,47 @@ static jobject resolve_declared(JNIEnv *env, jclass cls, const char *name,
 // =====================================================================
 
 static jobject Hooker_onCall(JNIEnv *env, jclass, jint hookId, jobjectArray args) {
-    if (hookId < 0 || hookId >= kMaxHooks ||
-        !g_slots[hookId].installed.load(std::memory_order_acquire)) {
+    std::shared_ptr<HookEntry> entry = acquire_hook_entry(hookId);
+    if (!entry) {
+        // Slot not published (or already torn down): run the original.
         return (jobject)g_orig_sentinel;
     }
-    HookSlot &s = g_slots[hookId];
-    s.call_count.fetch_add(1, std::memory_order_relaxed);
+
+    // A hook can fire the instant lsplant swaps the entry point, before
+    // hook_install has stored the backup. Waiting here (instead of returning
+    // ORIG immediately) means Hooker.callback always sees a non-null backup.
+    // Never wait on ourselves: a self-call from inside installation would
+    // deadlock, and running the original is the correct answer there anyway.
+    if (!entry->ready.load(std::memory_order_acquire) &&
+        entry->installer != std::this_thread::get_id()) {
+        std::unique_lock<std::mutex> lock(entry->ready_mutex);
+        entry->ready_cv.wait(lock, [&] { return entry->ready.load(std::memory_order_acquire); });
+    }
+
+    entry->call_count.fetch_add(1, std::memory_order_relaxed);
 
     jobject this_obj = nullptr;
-    if (!s.is_static && args) this_obj = env->GetObjectArrayElement(args, 0);
+    if (!entry->is_static && args) this_obj = env->GetObjectArrayElement(args, 0);
 
     jobject repl = nullptr;
     bool skip = false;
 
-    if (s.js_fn) {
+    if (entry->js_fn) {
         typedef int (*JsFn)(void *, void *, void *);
         jobject slot_val = nullptr;
-        int r = ((JsFn)s.js_fn)((void *)this_obj, (void *)args, (void *)&slot_val);
+        int r = ((JsFn)entry->js_fn)((void *)this_obj, (void *)args, (void *)&slot_val);
         if (r != 0) {
             skip = true;
             repl = slot_val;
         }
-    } else if (s.cb) {
+    } else if (entry->cb) {
         jobject r = nullptr;
-        skip = s.cb(hookId, this_obj, args, &r) != 0;
+        skip = entry->cb(hookId, this_obj, args, &r) != 0;
         repl = r;
-    } else if (s.cb_obj && s.cb_mid) {
+    } else if (entry->cb_obj && entry->cb_mid) {
         // Java-side billing handler. Contract mirrors Hooker.callback:
         // returning Hooker.ORIG runs the original, anything else replaces it.
-        jobject r = env->CallObjectMethod(s.cb_obj, s.cb_mid, args);
+        jobject r = env->CallObjectMethod(entry->cb_obj, entry->cb_mid, args);
         if (env->ExceptionCheck()) {
             env->ExceptionDescribe();
             env->ExceptionClear();
@@ -391,7 +559,28 @@ static jobject Hooker_onCall(JNIEnv *env, jclass, jint hookId, jobjectArray args
         if (repl) release_if_tracked(repl);
     }
 
-    if (this_obj) env->DeleteLocalRef(this_obj);
+    // No manual DeleteLocalRef(this_obj) here.
+    //
+    // onCall is a `static native` (helper Hooker.java), so it is entered
+    // through a JNI trampoline with its own local-reference frame: this_obj
+    // (from GetObjectArrayElement) and every other local ref made in this body
+    // is released when the native method returns. The explicit delete was
+    // therefore redundant -- and unsafe, because this_obj is the very object the
+    // Java-side callback runs against (Hooker.callback -> onCall -> callback may
+    // release it), so the delete could hit a slot ART had already freed.
+    //
+    // Observed crash on BillingClient.Builder.setListener:
+    //   Hooker_onCall -> DeleteLocalRef -> CheckJNI error path
+    //   -> Thread::DumpJavaStack -> ArtMethod::GetOatMethodQuickCode
+    //   -> SIGSEGV SEGV_MAPERR, fault addr 0x10
+    // That is an error report, not a stack overflow; it only surfaced once the
+    // QuickJS stack fix let hook bodies actually run.
+    //
+    // The DeleteLocalRef(r) above is left in place on purpose: r comes from
+    // CallObjectMethod in this same frame and is only deleted after an
+    // IsSameObject check against the global sentinel, so it cannot alias a slot
+    // released by the callback.
+    (void)this_obj;
     return result;
 }
 
@@ -496,22 +685,21 @@ static bool sig_of_method(JNIEnv *env, jobject method, std::string *out,
 static int hook_install(JNIEnv *env, jobject target, bool is_static,
                         const std::string &sig, JB_HookFn cb, void *js_fn,
                         jobject handler, const char *cb_name) {
-    if (!target) return -1;
+    if (!target) return kHookErrTarget;
     if (!g_helper_ready) {
         flog("JB_hook: helper not ready\n");
-        return -1;
+        return kHookErrNotReady;
     }
     if (!gj_lsplant_ready()) {
         flog("JB_hook: hook runtime not ready\n");
-        return -1;
+        return kHookErrNotReady;
     }
 
     int id = -1;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (int i = 0; i < kMaxHooks; i++) {
-            if (!g_slots[i].installed.load(std::memory_order_relaxed) &&
-                !g_slots[i].reserved) {
+            if (!g_slots[i].entry && !g_slots[i].reserved) {
                 g_slots[i].reserved = true;
                 id = i;
                 break;
@@ -520,7 +708,7 @@ static int hook_install(JNIEnv *env, jobject target, bool is_static,
     }
     if (id < 0) {
         flog("JB_hook: no slots\n");
-        return -1;
+        return kHookErrNoSlots;
     }
 
     // Resolve the Java-side callback (method name on the handler object with
@@ -538,41 +726,48 @@ static int hook_install(JNIEnv *env, jobject target, bool is_static,
             flog("JB_hook: java callback %s not found\n", cb_name);
             std::lock_guard<std::mutex> lock(g_mutex);
             g_slots[id].reserved = false;
-            return -1;
+            return kHookErrCallback;
         }
         handlerG = env->NewGlobalRef(handler);
         if (!handlerG) {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_slots[id].reserved = false;
-            return -1;
+            return kHookErrCallback;
         }
     }
 
-    HookSlot &s = g_slots[id];
-    // Populate everything before the trampoline goes live so a racing
-    // invocation never observes half-initialized state.
-    s.sig = sig;
-    s.is_static = is_static;
-    s.ret_type = ret_type_of(sig.c_str());
-    s.cb = cb;
-    s.js_fn = js_fn;
-    s.cb_obj = handlerG;
-    s.cb_mid = cb_mid;
-    s.call_count.store(0, std::memory_order_relaxed);
+    auto entry = std::make_shared<HookEntry>();
+    entry->sig = sig;
+    entry->is_static = is_static;
+    entry->ret_type = ret_type_of(sig.c_str());
+    entry->cb = cb;
+    entry->js_fn = js_fn;
+    entry->cb_obj = handlerG;
+    entry->cb_mid = cb_mid;
 
     jobject hooker = env->NewObject(g_hooker_cls, g_hooker_ctor);
     if (!hooker || env->ExceptionCheck()) {
         env->ExceptionClear();
         flog("JB_hook: hooker alloc fail\n");
-        if (handlerG) env->DeleteGlobalRef(handlerG);
-        s.cb_obj = nullptr;
-        s.cb_mid = nullptr;
         std::lock_guard<std::mutex> lock(g_mutex);
-        s.reserved = false;
-        return -1;
+        g_slots[id].reserved = false;
+        return kHookErrAlloc;
     }
     env->SetIntField(hooker, g_hooker_id_fid, id);
     env->SetBooleanField(hooker, g_hooker_static_fid, is_static ? JNI_TRUE : JNI_FALSE);
+    if (g_hooker_ret_fid) {
+        env->SetCharField(hooker, g_hooker_ret_fid, (jchar)entry->ret_type);
+    }
+
+    // Published BEFORE lsplant::Hook so the trampoline never sees a slot
+    // without an entry. entry->ready stays false until the backup is stored,
+    // so an early call blocks in onCall and then runs the original.
+    entry->installer = std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_slots[id].entry = entry;
+        // reserved stays true: the slot is published but not yet installable.
+    }
 
     vlog("JB_hook: calling lsplant::Hook target=%p hooker=%p cb=%p\n",
          (void *)target, (void *)hooker, (void *)g_callback_method);
@@ -583,30 +778,30 @@ static int hook_install(JNIEnv *env, jobject target, bool is_static,
          sig.c_str());
     if (!backup) {
         flog("JB_hook: runtime hook fail %s\n", sig.c_str());
-        if (handlerG) env->DeleteGlobalRef(handlerG);
-        s.cb_obj = nullptr;
-        s.cb_mid = nullptr;
-        std::lock_guard<std::mutex> lock(g_mutex);
-        s.reserved = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_slots[id].entry == entry) g_slots[id].entry.reset();
+            g_slots[id].reserved = false;
+        }
+        // Wake anything that raced in on this slot so it stops waiting.
+        mark_install_done(entry, nullptr, nullptr);
         env->DeleteLocalRef(hooker);
-        return -1;
+        return kHookErrRuntime;
     }
     env->SetObjectField(hooker, g_hooker_backup_fid, backup);
 
-    // lsplant::Hook returns a global ref — take ownership, do NOT DeleteLocalRef.
-    s.backup = (jobject)backup;
-    s.target = (jobject)env->NewGlobalRef(target);
-    // Publish: installed=true makes onCall treat the slot as valid. From
-    // trampoline-live until this point, onCall returns ORIG and the helper
-    // spins on backup (which is already set above), so originals still run.
-    s.installed.store(true, std::memory_order_release);
+    // lsplant::Hook returns a GLOBAL ref, so entry owns it directly (verified
+    // in external/lsplant .../lsplant.cc: JNI_NewGlobalRef before return).
+    // mark_install_done stores both and releases the latch.
+    entry->target = (jobject)env->NewGlobalRef(target);
+    mark_install_done(entry, (jobject)backup, entry->target);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        s.reserved = false;
+        g_slots[id].reserved = false;
     }
 
     env->DeleteLocalRef(hooker);
-    // backup is a global ref owned by s.backup — do not DeleteLocalRef.
+    // backup is a global ref owned by entry->backup — do not DeleteLocalRef.
 
     flog("JB_hook[%d]: %s static=%d java=%d\n", id, sig.c_str(), (int)is_static,
          handler ? 1 : 0);
@@ -646,13 +841,13 @@ int JB_hookConstructor(jclass cls, const char *sig, JB_HookFn cb) {
 
 int JB_hookMethodJs(jclass cls, const char *name, const char *sig, void *jsFn) {
     JNIEnv *env = get_env();
-    if (!env) return -1;
+    if (!env) return kHookErrNotReady;
     return hook_common(env, cls, name, sig, nullptr, jsFn, nullptr, nullptr);
 }
 
 int JB_hookConstructorJs(jclass cls, const char *sig, void *jsFn) {
     JNIEnv *env = get_env();
-    if (!env) return -1;
+    if (!env) return kHookErrNotReady;
     return hook_common(env, cls, "<init>", sig, nullptr, jsFn, nullptr, nullptr);
 }
 
@@ -677,32 +872,31 @@ bool JB_unhook(int hookId) {
     if (hookId < 0 || hookId >= kMaxHooks) return false;
     JNIEnv *env = get_env();
     if (!env) return false;
-    HookSlot &s = g_slots[hookId];
-    if (!s.installed.load(std::memory_order_acquire) || !s.target) return false;
 
-    if (!lsplant::UnHook(env, s.target)) {
+    std::shared_ptr<HookEntry> entry = acquire_hook_entry(hookId);
+    if (!entry || !entry->target) return false;
+
+    if (!lsplant::UnHook(env, entry->target)) {
         flog("JB_unhook[%d]: runtime unhook fail\n", hookId);
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (s.backup) { env->DeleteGlobalRef(s.backup); s.backup = nullptr; }
-    if (s.target) { env->DeleteGlobalRef(s.target); s.target = nullptr; }
-    if (s.cb_obj) { env->DeleteGlobalRef(s.cb_obj); s.cb_obj = nullptr; }
-    s.cb_mid = nullptr;
-    s.sig.clear();
-    s.cb = nullptr;
-    s.js_fn = nullptr;
-    s.installed.store(false, std::memory_order_release);
+    // Detach the slot entry under g_mutex; the shared_ptr destructor releases
+    // JNI global refs only after all in-flight callbacks / JB_callOriginal()
+    // calls on other threads (or self-unhook on this thread) finish.
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_slots[hookId].entry == entry) {
+            g_slots[hookId].entry.reset();
+        }
+    }
     flog("JB_unhook[%d]: ok\n", hookId);
     return true;
 }
 
 char JB_retTypeOf(int hookId) {
-    if (hookId < 0 || hookId >= kMaxHooks) return 0;
-    HookSlot &s = g_slots[hookId];
-    if (!s.installed.load(std::memory_order_acquire)) return 0;
-    return s.ret_type;
+    std::shared_ptr<HookEntry> entry = acquire_hook_entry(hookId);
+    return entry ? entry->ret_type : 0;
 }
 
 // =====================================================================
@@ -768,16 +962,16 @@ static bool unbox_result(JNIEnv *env, jobject boxed, char t, jvalue *out) {
 
 jvalue JB_callOriginal(int hookId, jobjectArray args) {
     jvalue r = {};
-    if (hookId < 0 || hookId >= kMaxHooks) return r;
+    if (!args) return r;
     JNIEnv *env = get_env();
     if (!env) return r;
-    HookSlot &s = g_slots[hookId];
-    if (!s.installed.load(std::memory_order_acquire) || !s.backup || !args) return r;
+    std::shared_ptr<HookEntry> entry = acquire_hook_entry(hookId);
+    if (!entry || !entry->backup) return r;
 
     jobject recv = nullptr;
     jobject argArr = args;
     jobjectArray localCopy = nullptr;
-    if (!s.is_static) {
+    if (!entry->is_static) {
         recv = env->GetObjectArrayElement(args, 0);
         jsize n = env->GetArrayLength(args);
         jclass objCls = env->FindClass("java/lang/Object");
@@ -795,7 +989,7 @@ jvalue JB_callOriginal(int hookId, jobjectArray args) {
     invokeArgs[0].l = recv;
     invokeArgs[1].l = argArr;
 
-    jobject res = env->CallObjectMethodA(s.backup, g_method_invoke, invokeArgs);
+    jobject res = env->CallObjectMethodA(entry->backup, g_method_invoke, invokeArgs);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         flog("JB_callOriginal[%d]: exception\n", hookId);
@@ -804,7 +998,7 @@ jvalue JB_callOriginal(int hookId, jobjectArray args) {
     if (recv) env->DeleteLocalRef(recv);
     if (localCopy) env->DeleteLocalRef(localCopy);
 
-    if (!unbox_result(env, res, s.ret_type, &r)) {
+    if (!unbox_result(env, res, entry->ret_type, &r)) {
         flog("JB_callOriginal[%d]: unbox fail\n", hookId);
     }
     return r;
@@ -829,31 +1023,21 @@ static jvalue call_parsed(JNIEnv *env, CallKind kind, jobject objOrCls,
     jvalue *jargs = nullptr;
     if (sp.num_args > 0) {
         jargs = new jvalue[sp.num_args];
-        const char *q = sig + 1;
         for (int i = 0; i < sp.num_args; i++) {
-            char t = *q;
-            if (t == 'L') {
-                jargs[i].l = va_arg(va, jobject);
-                while (*q && *q != ';') q++;
-                q++;
-            } else if (t == '[') {
-                jargs[i].l = va_arg(va, jobject);
-                q++;
-                if (*q == 'L') { while (*q && *q != ';') q++; q++; }
-                else q++;
-            } else {
-                switch (t) {
-                    case 'Z': jargs[i].z = (jboolean)va_arg(va, int); break;
-                    case 'B': jargs[i].b = (jbyte)va_arg(va, int); break;
-                    case 'C': jargs[i].c = (jchar)va_arg(va, int); break;
-                    case 'S': jargs[i].s = (jshort)va_arg(va, int); break;
-                    case 'I': jargs[i].i = va_arg(va, jint); break;
-                    case 'J': jargs[i].j = va_arg(va, jlong); break;
-                    case 'F': jargs[i].f = va_arg(va, double); break;
-                    case 'D': jargs[i].d = va_arg(va, double); break;
-                    default: break;
-                }
-                q++;
+            char t = sp.types[(size_t)i];
+            switch (t) {
+                case 'L': case '[':
+                    jargs[i].l = va_arg(va, jobject);
+                    break;
+                case 'Z': jargs[i].z = (jboolean)va_arg(va, int); break;
+                case 'B': jargs[i].b = (jbyte)va_arg(va, int); break;
+                case 'C': jargs[i].c = (jchar)va_arg(va, int); break;
+                case 'S': jargs[i].s = (jshort)va_arg(va, int); break;
+                case 'I': jargs[i].i = va_arg(va, jint); break;
+                case 'J': jargs[i].j = va_arg(va, jlong); break;
+                case 'F': jargs[i].f = va_arg(va, double); break;
+                case 'D': jargs[i].d = va_arg(va, double); break;
+                default: break;
             }
         }
     }
@@ -990,31 +1174,23 @@ jobject JB_newObject(jclass cls, const char *sig, ...) {
     jvalue *jargs = nullptr;
     if (sp.num_args > 0) {
         jargs = new jvalue[sp.num_args];
-        const char *q = sig + 1;
         va_list va;
         va_start(va, sig);
         for (int i = 0; i < sp.num_args; i++) {
-            char t = *q;
-            if (t == 'L') {
-                jargs[i].l = va_arg(va, jobject);
-                while (*q && *q != ';') q++; q++;
-            } else if (t == '[') {
-                jargs[i].l = va_arg(va, jobject);
-                q++;
-                if (*q == 'L') { while (*q && *q != ';') q++; q++; } else q++;
-            } else {
-                switch (t) {
-                    case 'Z': jargs[i].z = (jboolean)va_arg(va, int); break;
-                    case 'B': jargs[i].b = (jbyte)va_arg(va, int); break;
-                    case 'C': jargs[i].c = (jchar)va_arg(va, int); break;
-                    case 'S': jargs[i].s = (jshort)va_arg(va, int); break;
-                    case 'I': jargs[i].i = va_arg(va, jint); break;
-                    case 'J': jargs[i].j = va_arg(va, jlong); break;
-                    case 'F': jargs[i].f = va_arg(va, double); break;
-                    case 'D': jargs[i].d = va_arg(va, double); break;
-                    default: break;
-                }
-                q++;
+            char t = sp.types[(size_t)i];
+            switch (t) {
+                case 'L': case '[':
+                    jargs[i].l = va_arg(va, jobject);
+                    break;
+                case 'Z': jargs[i].z = (jboolean)va_arg(va, int); break;
+                case 'B': jargs[i].b = (jbyte)va_arg(va, int); break;
+                case 'C': jargs[i].c = (jchar)va_arg(va, int); break;
+                case 'S': jargs[i].s = (jshort)va_arg(va, int); break;
+                case 'I': jargs[i].i = va_arg(va, jint); break;
+                case 'J': jargs[i].j = va_arg(va, jlong); break;
+                case 'F': jargs[i].f = va_arg(va, double); break;
+                case 'D': jargs[i].d = va_arg(va, double); break;
+                default: break;
             }
         }
         va_end(va);
@@ -1668,6 +1844,11 @@ static bool hooker_setup(JNIEnv *env, jobject parentCl) {
     g_hooker_backup_fid = env->GetFieldID(g_hooker_cls, "backup", "Ljava/lang/reflect/Method;");
     g_hooker_id_fid = env->GetFieldID(g_hooker_cls, "hookId", "I");
     g_hooker_static_fid = env->GetFieldID(g_hooker_cls, "isStatic", "Z");
+    g_hooker_ret_fid = env->GetFieldID(g_hooker_cls, "returnType", "C");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        g_hooker_ret_fid = nullptr;
+    }
     jfieldID origFid = env->GetStaticFieldID(g_hooker_cls, "ORIG", "Ljava/lang/Object;");
     jobject origLocal = origFid ? env->GetStaticObjectField(g_hooker_cls, origFid) : nullptr;
 
@@ -2288,32 +2469,43 @@ bool JB_early_instrumentation_hook(JNIEnv *env) {
 }
 
 void JB_shutdown(void) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    JNIEnv *env = get_env();
-    if (env) {
-        for (auto ref : g_global_refs) env->DeleteGlobalRef(ref);
-        for (auto &[name, cls] : g_class_cache) env->DeleteGlobalRef(cls);
-        for (int i = 0; i < kMaxHooks; i++) {
-            if (g_slots[i].backup) env->DeleteGlobalRef(g_slots[i].backup);
-            if (g_slots[i].target) env->DeleteGlobalRef(g_slots[i].target);
-            if (g_slots[i].cb_obj) env->DeleteGlobalRef(g_slots[i].cb_obj);
-            g_slots[i].backup = nullptr;
-            g_slots[i].target = nullptr;
-            g_slots[i].cb_obj = nullptr;
-            g_slots[i].cb_mid = nullptr;
+    std::vector<std::shared_ptr<HookEntry>> entries_to_drop;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        JNIEnv *env = get_env();
+        if (env) {
+            for (auto ref : g_global_refs) env->DeleteGlobalRef(ref);
+            if (g_hooker_cls) env->DeleteGlobalRef(g_hooker_cls);
+            if (g_orig_sentinel) env->DeleteGlobalRef(g_orig_sentinel);
+            if (g_callback_method) env->DeleteGlobalRef(g_callback_method);
+            if (g_appClassLoader) env->DeleteGlobalRef(g_appClassLoader);
+            if (g_bridgeClassLoader) env->DeleteGlobalRef(g_bridgeClassLoader);
         }
-        if (g_hooker_cls) env->DeleteGlobalRef(g_hooker_cls);
-        if (g_orig_sentinel) env->DeleteGlobalRef(g_orig_sentinel);
-        if (g_callback_method) env->DeleteGlobalRef(g_callback_method);
+        for (int i = 0; i < kMaxHooks; i++) {
+            if (g_slots[i].entry) {
+                entries_to_drop.push_back(std::move(g_slots[i].entry));
+            }
+            g_slots[i].reserved = false;
+        }
+        g_hooker_cls = nullptr;
+        g_orig_sentinel = nullptr;
+        g_callback_method = nullptr;
+        g_hooker_ret_fid = nullptr;
+        g_helper_ready = false;
+        g_global_refs.clear();
+        g_appClassLoader = nullptr;
+        g_bridgeClassLoader = nullptr;
     }
-    g_hooker_cls = nullptr;
-    g_orig_sentinel = nullptr;
-    g_callback_method = nullptr;
-    g_helper_ready = false;
-    g_global_refs.clear();
-    g_class_cache.clear();
-    if (g_appClassLoader && env) env->DeleteGlobalRef(g_appClassLoader);
-    g_appClassLoader = nullptr;
-    if (g_bridgeClassLoader && env) env->DeleteGlobalRef(g_bridgeClassLoader);
-    g_bridgeClassLoader = nullptr;
+    // The class cache is guarded by g_class_mutex, not g_mutex.
+    {
+        std::lock_guard<std::mutex> lock(g_class_mutex);
+        JNIEnv *env = get_env();
+        if (env) {
+            for (auto &[name, cls] : g_class_cache) env->DeleteGlobalRef(cls);
+        }
+        g_class_cache.clear();
+        g_class_inflight.clear();
+    }
+    // Drop HookEntry refs outside g_mutex.
+    entries_to_drop.clear();
 }
