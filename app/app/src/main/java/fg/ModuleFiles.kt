@@ -78,7 +78,10 @@ private class SuShell {
     private val process = Runtime.getRuntime().exec(arrayOf(su()))
     private val source = process.inputStream.bufferedReader()
 
-    // one marker per command, counted up, so the reader knows when this command has answered
+    // one marker per command, counted up, paired with a per-shell random nonce so
+    // command output (e.g. a user script containing `@1@ 0`) can never terminate a read early
+    private val sessionNonce = java.util.UUID.randomUUID().toString().replace("-", "")
+    private val pidPrefix = "__PID_${sessionNonce}:"
     private var marker = 0
 
     // the id a background command echoed most recently, so it can be killed later
@@ -130,7 +133,7 @@ private class SuShell {
      */
     fun run(command: String): SuRun? = synchronized(lock) {
         marker++
-        val token = at() + marker + at()
+        val token = at() + sessionNonce + "_" + marker + at()
 
         if (!send(command + sbc43aa() + echo() + space() + token + space() + dollarQuestion())) {
             return SuRun("", -1)
@@ -147,18 +150,13 @@ private class SuShell {
                 Log.w("FKIAB-APP", "shell EOF: the su process is gone")
                 break
             }
-            val tail = line.removePrefix(token)
 
-            // the marker answers with its exit code: `@3@ 0`
-            val ended = tail.removePrefix(space()).toIntOrNull()
-            if (tail.length > 1 && tail.startsWith(space()) && ended != null) {
+            // the marker answers with its exit code: `@<nonce>_3@ 0`
+            val ended = parseEndMarker(line, token)
+            if (ended != null) {
                 code = ended
                 break
             }
-
-            // a lone number ahead of the marker is a background id a runBackground echoed
-            val number = line.toIntOrNull()
-            if (number != null) lastPid = number
 
             text.append(line + newline())
         }
@@ -168,21 +166,30 @@ private class SuShell {
 
     /**
      * Runs one command detached in the shell: it is launched in the background writing to the
-     * given file, and only its own id answers the marker, so a stream that never ends (logcat)
-     * can live inside the one shell instead of opening a second su the root manager would be
-     * asked about all over again. The id the shell echoes becomes `lastPid` for a later stop.
+     * given file, and only its own tagged id answers the marker, so a stream that never ends
+     * (logcat) can live inside the one shell instead of opening a second su the root manager
+     * would be asked about all over again. Only this tagged id updates `lastPid` — arbitrary
+     * numeric lines from generic `run()` calls are never treated as PIDs.
      */
-    fun runBackground(command: String, to: String): SuRun? =
-        run(command + sc30787() + to + redirect21() + ampEcho() + bang())
+    fun runBackground(command: String, to: String): SuRun? = synchronized(lock) {
+        val result = run(command + sc30787() + shellQuote(to) + redirect21() + ampEcho() + pidPrefix + bang())
+        if (result != null) {
+            val pid = parseBackgroundPid(result.text, pidPrefix)
+            if (pid != null && pid > 0) {
+                lastPid = pid
+            }
+        }
+        result
+    }
 
     /** Takes away the last command runBackground launched, when there was one. */
-    fun stop(): Boolean {
+    fun stop(): Boolean = synchronized(lock) {
         val pid = lastPid
         lastPid = 0
         // a kill of its own, written into the shell: `2>/dev/null` keeps an id already gone
         // quiet and `|| :` ends the line well, so the marker answers the kill as done well
         // whether that process is still there or not
-        return pid != 0 && run(kill() + pid + nullErr() + orColon()) != null
+        pid > 0 && run(kill() + pid + nullErr() + orColon()) != null
     }
 }
 
@@ -295,8 +302,76 @@ fun kindDir(kind: String): String = stateDir() + s6666cd() + scripts() + s6666cd
 /** The names switched off on one side. */
 fun disabledFile(kind: String): String = kindDir(kind) + s6666cd() + disabledTxt()
 
-/** The script file of one package on one side. */
-fun scriptFile(kind: String, name: String): String = kindDir(kind) + s6666cd() + name + _js()
+/**
+ * The script file of one package on one side.
+ *
+ * The name is a bare file name and nothing else: it is joined onto the script directory and the
+ * whole path is then handed to a root shell, so a `../` in it would walk out of the tree and let a
+ * write or a delete land on any file root owns. A name that is not bare is refused here, before a
+ * path exists, rather than being turned into a path somebody else's command is trusted with.
+ *
+ * This throws `IllegalArgumentException` on an invalid name. Every caller takes its name either
+ * from a package picker or from a row of [scriptFiles], which drops a file whose name would not
+ * pass [isValidScriptName], so no path built here can throw on a name the device handed us.
+ */
+fun scriptFile(kind: String, name: String): String {
+    require(isValidScriptName(name)) { "invalid script name: $name" }
+    return kindDir(kind) + s6666cd() + name + _js()
+}
+
+/** The longest script name the app will address: every real one is a package name or a word. */
+internal const val MAX_SCRIPT_NAME = 200
+
+/**
+ * Whether a script name is safe to join onto a script directory: a bare file name, with no path in
+ * it, no traversal, no leading dot, nothing blank and nothing longer than [MAX_SCRIPT_NAME].
+ *
+ * Package names (`com.example.app`), the module's own names (`global`, `user_script`) and the words
+ * people give their own scripts all pass, including spaces and dashes. Anything carrying a
+ * separator, a control character, `..` or a leading dot does not, so neither
+ * `../../modules/fkiab/module.prop` nor `.hidden` can name a file outside the script tree. `..` is
+ * refused anywhere in the name rather than only as a path segment: no real script needs two dots in
+ * a row, and the stricter rule is the shorter one to get right.
+ */
+internal fun isValidScriptName(name: String): Boolean {
+    if (name.isEmpty() || name.isBlank()) return false
+    if (name.length > MAX_SCRIPT_NAME) return false
+    if (name.startsWith(".")) return false
+    if (name.contains("..")) return false
+    if (name.contains('/') || name.contains('\\')) return false
+    // control characters are never part of a real script name, and a line break in one would tear
+    // the name out of the line-based name files (`disabled.txt`) and out of the listing above
+    if (name.any { it.isISOControl() }) return false
+    return true
+}
+
+/**
+ * Whether a whole path is one the app may hand a root shell to write or delete: a file of the
+ * module's own state tree, with no `..` segment and no NUL in it.
+ *
+ * This is the second line behind [isValidScriptName]. The write and delete helpers take a path, not
+ * a name, so they cannot lean on the name rule alone; and they are the last stop before
+ * `printf > path` and `rm -f path` run as root, which is exactly where a path that walked out of
+ * the tree has to be turned away.
+ *
+ * The tree is the boundary rather than just its `scripts` directory: the allowlist
+ * (`target_packages.txt`) sits beside `scripts` and is rewritten through the same [writeFile], and a
+ * check that only allowed `scripts/…` would have refused every scope save. Nothing outside
+ * `/data/local/fkiab/` is ever written or removed by this app.
+ */
+internal fun isWritableModulePath(path: String): Boolean {
+    val tree = stateDir() + s6666cd()
+    // the tree itself is something to sit under, never a file to overwrite or remove
+    if (path.length <= tree.length) return false
+    if (!path.startsWith(tree)) return false
+    if (path.contains('\u0000')) return false
+    return !path.split(s6666cd()).contains("..")
+}
+
+/** [isWritableModulePath] as an assertion, for a caller that would rather fail loudly than skip. */
+internal fun assertInsideScripts(path: String) {
+    require(isWritableModulePath(path)) { "refusing a path outside the module tree: $path" }
+}
 
 /** The names in a name file: comments and blank lines say nothing, so they are skipped. */
 fun lineNames(text: String): List<String> = text.split(newline())
@@ -310,7 +385,27 @@ fun names(path: String): List<String>? {
     return lineNames(read.text)
 }
 
-fun readFile(path: String): SuRun? = run(cat() + path + _2DevNull())
+/** Single-quotes an argument for POSIX sh, escaping embedded single quotes as `'\''`. */
+internal fun shellQuote(arg: String): String =
+    s3590cb() + arg.replace(s3590cb(), s853aa7()) + s3590cb()
+
+/** Parses a command end-marker line (`<token> <exitCode>`), or null if this is normal output. */
+internal fun parseEndMarker(line: String, token: String): Int? {
+    if (!line.startsWith(token)) return null
+    val tail = line.removePrefix(token)
+    if (!tail.startsWith(space())) return null
+    return tail.removePrefix(space()).toIntOrNull()
+}
+
+/** Extracts the tagged background PID from `runBackground` output, ignoring all other lines. */
+internal fun parseBackgroundPid(output: String, pidPrefix: String): Int? {
+    return output.split(newline()).asReversed().firstNotNullOfOrNull { line ->
+        if (!line.startsWith(pidPrefix)) null
+        else line.removePrefix(pidPrefix).trim().toIntOrNull()?.takeIf { it > 0 }
+    }
+}
+
+fun readFile(path: String): SuRun? = run(cat() + shellQuote(path) + _2DevNull())
 
 /**
  * Every script file on the device, from one `stat` over both script directories: it answers with
@@ -345,12 +440,21 @@ fun scriptFiles(): List<ScriptFile>? {
         val file = path.substringAfterLast(s6666cd())
         if (!file.endsWith(_js())) return@mapNotNull null
 
+        // a file on the device can be called anything, and its name is what every row action later
+        // turns back into a path. One whose name is not a bare name names nothing this app may
+        // address, so it is not listed at all: no row means no tap, no save and no delete for it.
+        val name = file.removeSuffix(_js())
+        if (!isValidScriptName(name)) {
+            Log.w("FKIAB-APP", "skipping a script whose name is not a bare name: $path")
+            return@mapNotNull null
+        }
+
         // the header block of the file itself, from the same load
         val headsOf = headLines(heads, path)
 
         ScriptFile(
             kind = kind,
-            name = file.removeSuffix(_js()),
+            name = name,
             // the moment its contents were last written: a user script by its own file time,
             // a bundled one by what its `// modified-at:` says, since the mtime of a file the
             // module installed only remembers the install
@@ -464,9 +568,19 @@ private fun daysSinceEpoch(year: Int, month: Int, day: Int): Long {
  * Writes a whole file, making its directory first. Each line is single-quoted so the shell takes
  * it as text, `'\''` being how a quote inside the text has to be written. printf repeats its one
  * format over every argument, so the format is said once and the lines follow it.
+ *
+ * A path outside the module's own state tree is refused before the shell sees it. These write as
+ * root, so a path that walked out of the tree through a `..` is the one thing that must not reach
+ * `printf > path`: the write is skipped, the command is never formed, and the caller is told the
+ * same way it is told a missing `su` — the path is not one this app writes.
  */
 fun writeFile(path: String, lines: List<String>): SuRun? {
-    var command = mkdirP() + path.substringBeforeLast(s6666cd()) + se3e2dc() + printf()
+    if (!isWritableModulePath(path)) {
+        Log.w("FKIAB-APP", "refusing to write outside the module tree: $path")
+        return null
+    }
+
+    var command = mkdirP() + shellQuote(path.substringBeforeLast(s6666cd())) + se3e2dc() + printf()
 
     if (lines.isNotEmpty()) {
         command += fmtSN()
@@ -478,10 +592,10 @@ fun writeFile(path: String, lines: List<String>): SuRun? {
     }
 
     lines.forEach { line ->
-        command += s3590cb() + line.replace(s3590cb(), s853aa7()) + s3590cb() + space()
+        command += shellQuote(line) + space()
     }
 
-    return run(command + sc30787() + path)
+    return run(command + sc30787() + shellQuote(path))
 }
 
 /** Replaces one of the name files, the allowlist and the two disabled files share this shape. */
@@ -496,8 +610,14 @@ fun writeNames(path: String, names: List<String>): SuRun? = writeFile(path, name
 fun writeText(path: String, text: String): SuRun? =
     writeFile(path, if (text.isEmpty()) emptyList() else text.removeSuffix(newline()).split(newline()))
 
-/** Takes a script file away. */
-fun removeFile(path: String): SuRun? = run(rmF() + path + space() + _2DevNull())
+/** Takes a script file away. A path outside the module tree is refused, as it is for a write. */
+fun removeFile(path: String): SuRun? {
+    if (!isWritableModulePath(path)) {
+        Log.w("FKIAB-APP", "refusing to remove outside the module tree: $path")
+        return null
+    }
+    return run(rmF() + shellQuote(path) + space() + _2DevNull())
+}
 
 /** Whether a su run is worth reporting: nothing to report when it started and ended fine. */
 fun failure(run: SuRun?, missingSu: String, denied: String): String? {

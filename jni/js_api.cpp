@@ -14,6 +14,7 @@
 #include "frida-gumjs.h"
 
 #include "java_bridge.h"
+#include "json_util.h"
 #include "log.h"
 #include "util.h"
 
@@ -247,29 +248,10 @@ static jobject json_to_boxed(JsonNode *node, char t, JNIEnv *env, bool *created)
     return g;
 }
 
-// Parse a JSON array into a C++ vector of per-position type chars (from sig),
-// returning boxed global jobjects (caller frees via release).
-// sig is full "(...)X"; we skip '(' and parse arg types.
-static std::vector<char> sig_arg_types(const char *sig) {
-    std::vector<char> out;
-    if (!sig || sig[0] != '(') return out;
-    const char *p = sig + 1;
-    while (*p && *p != ')') {
-        if (*p == 'L') {
-            out.push_back('L');
-            while (*p && *p != ';') p++;
-            if (*p == ';') p++;
-        } else if (*p == '[') {
-            out.push_back('[');
-            p++;
-            if (*p == 'L') { while (*p && *p != ';') p++; if (*p==';') p++; }
-            else p++;
-        } else {
-            out.push_back(*p);
-            p++;
-        }
-    }
-    return out;
+// Parse a JNI signature "(...)X" into per-position type chars.
+// Handles multi-dimensional arrays (e.g. "[[I", "[[Ljava/lang/String;").
+static bool sig_arg_types(const char *sig, std::vector<char> &out, char *ret_type = nullptr) {
+    return fkiab::parse_sig_arg_types(sig, out, ret_type);
 }
 
 // =====================================================================
@@ -289,6 +271,59 @@ JB_EXPORT void jb_release(jobject g) {
     // and removes from tracking. Double-release safe: erase no-op, then
     // DeleteGlobalRef on already-deleted ref is a no-op with a warning.
     JB_deleteGlobal(g);
+}
+
+// Superclass dot-name for `dotName`, or "" for java.lang.Object / no super.
+// bridge.js walks this chain so inherited instance fields resolve by name
+// (jb_fieldsJson only reports declared fields; reads go through GetFieldID,
+// which already searches supers).
+JB_EXPORT char *jb_superclassName(const char *dotName) {
+    JNIEnv *env = jenv();
+    if (!env || !dotName) return dup_cstr("");
+    jclass cls = JB_findClass(dotName);
+    if (!cls) return dup_cstr("");
+    jclass classCls = env->FindClass("java/lang/Class");
+    if (!classCls) { env->ExceptionClear(); return dup_cstr(""); }
+    jmethodID getSuperclass = env->GetMethodID(classCls, "getSuperclass",
+                                               "()Ljava/lang/Class;");
+    jmethodID getClassName = (getSuperclass && !env->ExceptionCheck())
+        ? env->GetMethodID(classCls, "getName", "()Ljava/lang/String;")
+        : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    std::string out;
+    if (getSuperclass && getClassName) {
+        jobject sup = env->CallObjectMethod(cls, getSuperclass);
+        if (!env->ExceptionCheck() && sup) {
+            jstring jn = (jstring)env->CallObjectMethod(sup, getClassName);
+            if (!env->ExceptionCheck() && jn) {
+                const char *s = env->GetStringUTFChars(jn, nullptr);
+                if (s) {
+                    out = s;
+                    for (auto &ch : out) if (ch == '/') ch = '.';
+                    env->ReleaseStringUTFChars(jn, s);
+                }
+                env->DeleteLocalRef(jn);
+            }
+            env->DeleteLocalRef(sup);
+        }
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(classCls);
+    return dup_cstr(out.c_str());
+}
+
+// JNI IsSameObject on two tracked handles (Java.isMainThread, $isSameObject).
+JB_EXPORT int jb_isSameObject(jobject a, jobject b) {
+    JNIEnv *env = jenv();
+    if (!env) return 0;
+    return env->IsSameObject(a, b) ? 1 : 0;
+}
+
+// Clone a tracked global ref into a second tracked global ref
+// (JObj.$clone / Java.retain). NewGlobalRef accepts global refs too.
+JB_EXPORT jobject jb_newGlobalRef(jobject h) {
+    if (!h) return nullptr;
+    return JB_newGlobal(h);
 }
 
 // ---- methodsJson(dotName) â†’ JSON array of {name, sig, ret, static} ----
@@ -382,7 +417,10 @@ JB_EXPORT char *jb_methodsJson(const char *dotName) {
                             for (const char *q = cn2; *q; q++) sig += (*q=='.')?'/':*q;
                             sig += ";";
                         }
-                        if (jpn) env->ReleaseStringUTFChars(jpn, cn2);
+                        if (jpn) {
+                            env->ReleaseStringUTFChars(jpn, cn2);
+                            env->DeleteLocalRef(jpn);
+                        }
                         env->DeleteLocalRef(pc);
                     }
                     env->DeleteLocalRef(params);
@@ -408,7 +446,10 @@ JB_EXPORT char *jb_methodsJson(const char *dotName) {
                         for (const char *q = rn; *q; q++) sig += (*q=='.')?'/':*q;
                         sig += ";";
                     }
-                    if (jrn) env->ReleaseStringUTFChars(jrn, rn);
+                    if (jrn) {
+                        env->ReleaseStringUTFChars(jrn, rn);
+                        env->DeleteLocalRef(jrn);
+                    }
                     env->DeleteLocalRef(retCls);
                 } else {
                     sig += "V";
@@ -436,7 +477,10 @@ JB_EXPORT char *jb_methodsJson(const char *dotName) {
                     }
                 }
 
-                if (jmn) env->ReleaseStringUTFChars(jmn, mn);
+                if (jmn) {
+                    env->ReleaseStringUTFChars(jmn, mn);
+                    env->DeleteLocalRef(jmn);
+                }
                 env->DeleteLocalRef(m);
             }
             env->DeleteLocalRef(methods);
@@ -471,7 +515,9 @@ JB_EXPORT char *jb_methodsJson(const char *dotName) {
     return out ? out : dup_cstr("[]");
 }
 
-// ---- fieldsJson(dotName) â†’ JSON array of {name, sig, static} ----
+// ---- fieldsJson(dotName) -> JSON array of {name, sig, static} ----
+// Declared fields only (no supers): bridge.js walks the superclass chain with
+// jb_superclassName() so inherited instance fields still resolve.
 JB_EXPORT char *jb_fieldsJson(const char *dotName) {
     JNIEnv *env = jenv();
     if (!env || !dotName) return dup_cstr("[]");
@@ -529,8 +575,14 @@ JB_EXPORT char *jb_fieldsJson(const char *dotName) {
         json_builder_add_boolean_value(b, (mods & 0x0008) != 0);
         json_builder_end_object(b);
 
-        if (jfn) env->ReleaseStringUTFChars(jfn, fn);
-        if (jtn) env->ReleaseStringUTFChars(jtn, tn);
+        if (jfn) {
+            env->ReleaseStringUTFChars(jfn, fn);
+            env->DeleteLocalRef(jfn);
+        }
+        if (jtn) {
+            env->ReleaseStringUTFChars(jtn, tn);
+            env->DeleteLocalRef(jtn);
+        }
         if (tc) env->DeleteLocalRef(tc);
         env->DeleteLocalRef(f);
     }
@@ -574,8 +626,22 @@ JB_EXPORT char *jb_sigOf(int hookId) {
 // boxed primitives unboxed via expected sig type â€” but we don't have the
 // per-arg sig here without storing it; use runtime inspection instead).
 JB_EXPORT char *jb_argsToJson(int hookId, jobjectArray args) {
+    (void)hookId;
     JNIEnv *env = jenv();
     if (!env || !args) return dup_cstr("[]");
+
+    if (env->PushLocalFrame(64) != 0) return dup_cstr("[]");
+
+    jclass strCls   = env->FindClass("java/lang/String");
+    jclass intCls   = env->FindClass("java/lang/Integer");
+    jclass longCls  = env->FindClass("java/lang/Long");
+    jclass boolCls  = env->FindClass("java/lang/Boolean");
+    jclass doubleCls = env->FindClass("java/lang/Double");
+    jclass floatCls = env->FindClass("java/lang/Float");
+    jclass byteCls  = env->FindClass("java/lang/Byte");
+    jclass shortCls = env->FindClass("java/lang/Short");
+    jclass charCls  = env->FindClass("java/lang/Character");
+    if (env->ExceptionCheck()) env->ExceptionClear();
 
     JsonBuilder *b = json_builder_new();
     json_builder_begin_array(b);
@@ -586,40 +652,34 @@ JB_EXPORT char *jb_argsToJson(int hookId, jobjectArray args) {
             json_builder_add_null_value(b);
             continue;
         }
-        // Runtime type inspection: if it's a String â†’ string; if boxed
-        // primitive â†’ unbox generically; else handle.
-        jclass c = env->GetObjectClass(a);
-        jclass strCls = env->FindClass("java/lang/String");
-        jclass intCls = env->FindClass("java/lang/Integer");
-        jclass longCls = env->FindClass("java/lang/Long");
-        jclass boolCls = env->FindClass("java/lang/Boolean");
-        jclass doubleCls = env->FindClass("java/lang/Double");
-        jclass floatCls = env->FindClass("java/lang/Float");
-        if (env->IsInstanceOf(a, strCls)) {
+        // Runtime type inspection: String -> string; all 8 boxed primitive
+        // wrapper types -> unboxed JSON primitives; else tracked {"$h"} handle.
+        if (strCls && env->IsInstanceOf(a, strCls)) {
             obj_to_json(b, a, 'L', env);
-        } else if (env->IsInstanceOf(a, intCls)) {
+        } else if (intCls && env->IsInstanceOf(a, intCls)) {
             obj_to_json(b, a, 'I', env);
-        } else if (env->IsInstanceOf(a, longCls)) {
+        } else if (longCls && env->IsInstanceOf(a, longCls)) {
             obj_to_json(b, a, 'J', env);
-        } else if (env->IsInstanceOf(a, boolCls)) {
+        } else if (boolCls && env->IsInstanceOf(a, boolCls)) {
             obj_to_json(b, a, 'Z', env);
-        } else if (env->IsInstanceOf(a, doubleCls)) {
+        } else if (doubleCls && env->IsInstanceOf(a, doubleCls)) {
             obj_to_json(b, a, 'D', env);
-        } else if (env->IsInstanceOf(a, floatCls)) {
+        } else if (floatCls && env->IsInstanceOf(a, floatCls)) {
             obj_to_json(b, a, 'F', env);
+        } else if (byteCls && env->IsInstanceOf(a, byteCls)) {
+            obj_to_json(b, a, 'B', env);
+        } else if (shortCls && env->IsInstanceOf(a, shortCls)) {
+            obj_to_json(b, a, 'S', env);
+        } else if (charCls && env->IsInstanceOf(a, charCls)) {
+            obj_to_json(b, a, 'C', env);
         } else {
             obj_to_json(b, a, 'L', env);  // handle
         }
-        env->DeleteLocalRef(strCls);
-        env->DeleteLocalRef(intCls);
-        env->DeleteLocalRef(longCls);
-        env->DeleteLocalRef(boolCls);
-        env->DeleteLocalRef(doubleCls);
-        env->DeleteLocalRef(floatCls);
-        env->DeleteLocalRef(c);
         env->DeleteLocalRef(a);
     }
     json_builder_end_array(b);
+    env->PopLocalFrame(nullptr);
+
     JsonNode *root = json_builder_get_root(b);
     gchar *out = json_to_string(root, FALSE);
     json_node_free(root);
@@ -650,11 +710,13 @@ JB_EXPORT bool jb_setArgJson(int hookId, jobjectArray args, int idx,
     return true;
 }
 
-// ---- callOriginalJson(hookId, args) â†’ JSON result ----
-// Primitives as numbers/bools, Strings as JSON strings, other objects as
-// {"$h"} (fresh owned global). Null for void / errors.
-// No JsonBuilder: json_to_string on a scalar root node faults in this glib
-// build (same crash as jb_callStaticJson, fixed there with snprintf).
+// Forward declaration of dynamic JSON object serializer.
+static std::string jobj_result(JNIEnv *env, jobject r);
+
+// ---- callOriginalJson(hookId, args) -> JSON result ----
+// Primitives as numbers/bools, Strings as JSON strings (arbitrary length,
+// full RFC 8259 control-char escaping), other objects as {"$h"} (fresh owned
+// global). Null for void / errors.
 JB_EXPORT char *jb_callOriginalJson(int hookId, jobjectArray args) {
     JNIEnv *env = jenv();
     if (!env) return dup_cstr("null");
@@ -662,46 +724,27 @@ JB_EXPORT char *jb_callOriginalJson(int hookId, jobjectArray args) {
     jvalue r = JB_callOriginal(hookId, args);
     if (env->ExceptionCheck()) env->ExceptionClear();
 
-    char result[512] = "null";
+    std::string result = "null";
+    char num[64];
     switch (rt) {
-        case 'V': strcpy(result, "null"); break;
-        case 'Z': snprintf(result, sizeof(result), "%s", r.z ? "true" : "false"); break;
-        case 'B': snprintf(result, sizeof(result), "%d", (int)r.b); break;
-        case 'C': snprintf(result, sizeof(result), "%d", (int)r.c); break;
-        case 'S': snprintf(result, sizeof(result), "%d", (int)r.s); break;
-        case 'I': snprintf(result, sizeof(result), "%d", (int)r.i); break;
-        case 'J': snprintf(result, sizeof(result), "%lld", (long long)r.j); break;
-        case 'F': snprintf(result, sizeof(result), "%g", (double)r.f); break;
-        case 'D': snprintf(result, sizeof(result), "%g", r.d); break;
+        case 'V': result = "null"; break;
+        case 'Z': result = r.z ? "true" : "false"; break;
+        case 'B': snprintf(num, sizeof(num), "%d", (int)r.b); result = num; break;
+        case 'C': snprintf(num, sizeof(num), "%d", (int)r.c); result = num; break;
+        case 'S': snprintf(num, sizeof(num), "%d", (int)r.s); result = num; break;
+        case 'I': snprintf(num, sizeof(num), "%d", (int)r.i); result = num; break;
+        case 'J': snprintf(num, sizeof(num), "%lld", (long long)r.j); result = num; break;
+        case 'F': result = fkiab::json_number_double((double)r.f); break;
+        case 'D': result = fkiab::json_number_double(r.d); break;
         case 'L': case '[': {
-            if (r.l) {
-                jclass strCls = env->FindClass("java/lang/String");
-                if (strCls && env->IsInstanceOf(r.l, strCls)) {
-                    const char *s = env->GetStringUTFChars((jstring)r.l, nullptr);
-                    char esc[512];
-                    size_t ei = 0;
-                    esc[ei++] = '"';
-                    for (const char *q = s ? s : ""; *q && ei < sizeof(esc) - 3; q++) {
-                        if (*q == '"' || *q == '\\') esc[ei++] = '\\';
-                        esc[ei++] = *q;
-                    }
-                    esc[ei++] = '"';
-                    esc[ei] = 0;
-                    if (s) env->ReleaseStringUTFChars((jstring)r.l, s);
-                    snprintf(result, sizeof(result), "%s", esc);
-                } else {
-                    jobject g = JB_newGlobal(r.l);
-                    snprintf(result, sizeof(result), "{\"$h\":\"0x%p\"}", (void *)g);
-                }
-                if (strCls) env->DeleteLocalRef(strCls);
-                env->DeleteLocalRef(r.l);
-            }
+            result = jobj_result(env, r.l);
+            if (r.l) env->DeleteLocalRef(r.l);
             break;
         }
-        default: strcpy(result, "null"); break;
+        default: result = "null"; break;
     }
-    flog("callOriginalJson: hookId=%d rt=%c returning %s\n", hookId, rt, result);
-    return dup_cstr(result);
+    flog("callOriginalJson: hookId=%d rt=%c returning len=%zu\n", hookId, rt, result.size());
+    return dup_cstr(result.c_str());
 }
 
 // ---- newArrayJson(componentDotName, elementsJson) â†’ global jobjectArray ----
@@ -850,56 +893,96 @@ JB_EXPORT jobject jb_boxJson(char type, const char *json) {
 }
 
 // ---- Typed call wrappers (args as JSON array string) ----
-// Each returns a JSON string: primitives as numbers, objects as {"$h"}.
+// Each returns a JSON string: primitives as numbers/bools, strings as properly
+// escaped arbitrary-length JSON strings, other objects as {"$h"}.
 
-static jobject *parse_args_array(const char *argsJson, const std::vector<char> &types,
-                                 JNIEnv *env, int *count, bool **createdOut) {
-    *count = 0;
-    *createdOut = nullptr;
-    if (!argsJson) return nullptr;
+// RAII owner for parsed JSON arguments: releases ONLY the boxed globals newly
+// created during parsing; {"$h"} handles belong to the JS glue.
+struct ParsedArgs {
+    std::vector<jobject> boxed;
+    std::vector<bool> created;
+
+    ~ParsedArgs() {
+        for (size_t i = 0; i < boxed.size(); i++) {
+            if (boxed[i] && i < created.size() && created[i]) {
+                JB_deleteGlobal(boxed[i]);
+            }
+        }
+    }
+    ParsedArgs() = default;
+    ParsedArgs(const ParsedArgs &) = delete;
+    ParsedArgs &operator=(const ParsedArgs &) = delete;
+};
+
+static bool parse_args_array(const char *argsJson, const std::vector<char> &types,
+                             JNIEnv *env, ParsedArgs &out) {
+    out.boxed.clear();
+    out.created.clear();
+    if (!argsJson) return types.empty();
     JsonParser *p = json_parser_new();
     if (!json_parser_load_from_data(p, argsJson, -1, nullptr)) {
         g_object_unref(p);
-        return nullptr;
+        return false;
     }
     JsonNode *root = json_parser_get_root(p);
-    if (json_node_get_node_type(root) != JSON_NODE_ARRAY) {
+    if (!root || json_node_get_node_type(root) != JSON_NODE_ARRAY) {
         g_object_unref(p);
-        return nullptr;
+        return false;
     }
     JsonArray *arr = json_node_get_array(root);
     jsize n = (jsize)json_array_get_length(arr);
     if (n != (jsize)types.size()) {
         g_object_unref(p);
-        return nullptr;
+        return false;
     }
-    jobject *out = new jobject[n];
-    bool *created = new bool[n];
+    out.boxed.resize((size_t)n, nullptr);
+    out.created.resize((size_t)n, false);
     for (jsize i = 0; i < n; i++) {
         JsonNode *el = json_array_get_element(arr, (guint)i);
-        out[i] = json_to_boxed(el, types[i], env, &created[i]);
+        bool created = false;
+        out.boxed[(size_t)i] = json_to_boxed(el, types[(size_t)i], env, &created);
+        out.created[(size_t)i] = created;
     }
-    *count = n;
-    *createdOut = created;
     g_object_unref(p);
-    return out;
+    return true;
 }
 
-// Frees only the elements we created; {"$h"} handles belong to the JS glue.
-static void free_args_array(jobject *args, bool *created, int n) {
-    if (created) {
-        for (int i = 0; i < n; i++)
-            if (args[i] && created[i]) JB_deleteGlobal(args[i]);
-        delete[] created;
+static void unbox_jvalues(JNIEnv *env, const std::vector<char> &types,
+                          const ParsedArgs &parsed, std::vector<jobject> &locals,
+                          std::vector<jvalue> &jv) {
+    const size_t n = types.size();
+    locals.assign(n, nullptr);
+    jv.assign(n, jvalue{});
+    for (size_t i = 0; i < n; i++) {
+        locals[i] = parsed.boxed[i] ? env->NewLocalRef(parsed.boxed[i]) : nullptr;
+        char t = types[i];
+        if (t == 'L' || t == '[') {
+            jv[i].l = locals[i];
+            continue;
+        }
+        if (!locals[i]) continue;
+        jclass c = env->GetObjectClass(locals[i]);
+        if (!c) { env->ExceptionClear(); continue; }
+        switch (t) {
+            case 'Z': jv[i].z = env->CallBooleanMethod(locals[i], env->GetMethodID(c, "booleanValue", "()Z")); break;
+            case 'I': jv[i].i = env->CallIntMethod(locals[i], env->GetMethodID(c, "intValue", "()I")); break;
+            case 'J': jv[i].j = env->CallLongMethod(locals[i], env->GetMethodID(c, "longValue", "()J")); break;
+            case 'D': jv[i].d = env->CallDoubleMethod(locals[i], env->GetMethodID(c, "doubleValue", "()D")); break;
+            case 'F': jv[i].f = env->CallFloatMethod(locals[i], env->GetMethodID(c, "floatValue", "()F")); break;
+            case 'S': jv[i].s = env->CallShortMethod(locals[i], env->GetMethodID(c, "shortValue", "()S")); break;
+            case 'B': jv[i].b = env->CallByteMethod(locals[i], env->GetMethodID(c, "byteValue", "()B")); break;
+            case 'C': jv[i].c = env->CallCharMethod(locals[i], env->GetMethodID(c, "charValue", "()C")); break;
+            default: break;
+        }
+        env->DeleteLocalRef(c);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
-    delete[] args;
 }
 
-// Serialize a returned jobject into a JSON result buffer: String â†’ escaped
-// JSON string, other objects â†’ {"$h"} tracked global, null/exception â†’ null.
-// NOTE: no JsonBuilder here â€” scalar/no-begin roots fault at 0x0 in
-// json_to_string on this glib build (array roots are fine).
-static void jobj_result(JNIEnv *env, jobject r, char *result, size_t sz) {
+// Serialize a returned jobject into a dynamic JSON string: String -> fully
+// escaped RFC 8259 JSON string (arbitrary length), other objects -> {"$h"}
+// tracked global, null/exception -> "null".
+static std::string jobj_result(JNIEnv *env, jobject r) {
     if (env->ExceptionCheck()) {
         jobject exc = env->ExceptionOccurred();
         env->ExceptionClear();
@@ -914,36 +997,32 @@ static void jobj_result(JNIEnv *env, jobject r, char *result, size_t sz) {
                     snprintf(en, sizeof(en), "%s", s ? s : "?");
                     if (s) env->ReleaseStringUTFChars(jn, s);
                 }
+                if (jn) env->DeleteLocalRef(jn);
                 env->ExceptionClear();
             }
             if (ec) env->DeleteLocalRef(ec);
             env->DeleteLocalRef(exc);
         }
         flog("jobj_result: EXCEPTION %s\n", en);
-        snprintf(result, sz, "null");
-        return;
+        return "null";
     }
-    if (!r) { snprintf(result, sz, "null"); return; }
+    if (!r) return "null";
     jclass strCls = env->FindClass("java/lang/String");
+    std::string out = "null";
     if (strCls && env->IsInstanceOf(r, strCls)) {
         const char *s = env->GetStringUTFChars((jstring)r, nullptr);
-        char esc[400];
-        size_t ei = 0;
-        esc[ei++] = '"';
-        for (const char *q = s ? s : ""; *q && ei < sizeof(esc) - 3; q++) {
-            if (*q == '"' || *q == '\\') esc[ei++] = '\\';
-            esc[ei++] = *q;
-        }
-        esc[ei++] = '"';
-        esc[ei] = 0;
+        out = fkiab::json_escape_string(s ? s : "");
         if (s) env->ReleaseStringUTFChars((jstring)r, s);
-        snprintf(result, sz, "%s", esc);
     } else {
         jobject g = JB_newGlobal(r);
-        if (g) snprintf(result, sz, "{\"$h\":\"0x%p\"}", (void *)g);
-        else snprintf(result, sz, "null");
+        if (g) {
+            char hbuf[48];
+            snprintf(hbuf, sizeof(hbuf), "{\"$h\":\"0x%p\"}", (void *)g);
+            out = hbuf;
+        }
     }
     if (strCls) env->DeleteLocalRef(strCls);
+    return out;
 }
 
 JB_EXPORT char *jb_callStaticJson(jclass cls, const char *name, const char *sig,
@@ -952,305 +1031,237 @@ JB_EXPORT char *jb_callStaticJson(jclass cls, const char *name, const char *sig,
          (void *)cls, name ? name : "(null)", sig ? sig : "(null)",
          argsJson ? argsJson : "(null)");
     JNIEnv *env = jenv();
-    if (!env || !cls || !sig) return dup_cstr("null");
-    if (env->PushLocalFrame(64) != 0) return dup_cstr("null");
+    if (!env || !cls || !name || !sig) return dup_cstr("null");
 
-    std::vector<char> types = sig_arg_types(sig);
-    int n = 0;
-    bool *boxedCreated = nullptr;
-    jobject *boxed = parse_args_array(argsJson, types, env, &n, &boxedCreated);
-    flog("callStaticJson: parsed n=%d boxed=%p\n", n, (void *)boxed);
-    if (!boxed && n > 0) {
-        flog("callStaticJson: parse_args_array failed\n");
-        env->PopLocalFrame(nullptr);
+    std::vector<char> types;
+    char rt = 0;
+    if (!sig_arg_types(sig, types, &rt)) {
+        flog("callStaticJson: invalid sig %s\n", sig);
         return dup_cstr("null");
     }
 
-    char rt = 0;
+    if (env->PushLocalFrame(64 + (jint)types.size() * 2) != 0) return dup_cstr("null");
+
+    std::string result = "null";
     {
-        const char *rp = strrchr(sig, ')');
-        rt = rp ? rp[1] : sig[strlen(sig) - 1];
-    }
-    jvalue *jv = new jvalue[n > 0 ? n : 1];
-    jobject *locals = new jobject[n > 0 ? n : 1];
-    for (int i = 0; i < n; i++) {
-        locals[i] = boxed[i] ? env->NewLocalRef(boxed[i]) : nullptr;
-        if (types[i] == 'L' || types[i] == '[') {
-            jv[i].l = locals[i];
-        } else if (types[i] == 'Z') {
-            jv[i].z = locals[i] ? env->CallBooleanMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "booleanValue", "()Z")) : JNI_FALSE;
-        } else if (types[i] == 'I') {
-            jv[i].i = locals[i] ? env->CallIntMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "intValue", "()I")) : 0;
-        } else if (types[i] == 'J') {
-            jv[i].j = locals[i] ? env->CallLongMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "longValue", "()J")) : 0;
-        } else if (types[i] == 'D') {
-            jv[i].d = locals[i] ? env->CallDoubleMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "doubleValue", "()D")) : 0.0;
-        } else if (types[i] == 'F') {
-            jv[i].f = locals[i] ? env->CallFloatMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "floatValue", "()F")) : 0.0f;
-        } else if (types[i] == 'S') {
-            jv[i].s = locals[i] ? env->CallShortMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "shortValue", "()S")) : 0;
-        } else if (types[i] == 'B') {
-            jv[i].b = locals[i] ? env->CallByteMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "byteValue", "()B")) : 0;
-        } else if (types[i] == 'C') {
-            jv[i].c = locals[i] ? env->CallCharMethod(locals[i],
-                env->GetMethodID(env->GetObjectClass(locals[i]), "charValue", "()C")) : 0;
+        ParsedArgs parsed;
+        if (!parse_args_array(argsJson, types, env, parsed)) {
+            flog("callStaticJson: parse_args_array failed (expected %zu args)\n", types.size());
+            env->PopLocalFrame(nullptr);
+            return dup_cstr("null");
+        }
+
+        std::vector<jobject> locals;
+        std::vector<jvalue> jv;
+        unbox_jvalues(env, types, parsed, locals, jv);
+
+        jmethodID mid = env->GetStaticMethodID(cls, name, sig);
+        flog("callStaticJson: mid=%p\n", (void *)mid);
+        if (!mid) { env->ExceptionClear(); }
+
+        if (mid) {
+            const jvalue *jvp = jv.empty() ? nullptr : jv.data();
+            char num[64];
+            switch (rt) {
+                case 'V':
+                    env->CallStaticVoidMethodA(cls, mid, jvp);
+                    result = "null";
+                    break;
+                case 'Z':
+                    result = env->CallStaticBooleanMethodA(cls, mid, jvp) ? "true" : "false";
+                    break;
+                case 'I': {
+                    jint rv = env->CallStaticIntMethodA(cls, mid, jvp);
+                    flog("callStaticJson: CallStaticIntMethodA returned %d\n", (int)rv);
+                    snprintf(num, sizeof(num), "%d", (int)rv);
+                    result = num;
+                    break;
+                }
+                case 'J':
+                    snprintf(num, sizeof(num), "%lld", (long long)env->CallStaticLongMethodA(cls, mid, jvp));
+                    result = num;
+                    break;
+                case 'D':
+                    result = fkiab::json_number_double(env->CallStaticDoubleMethodA(cls, mid, jvp));
+                    break;
+                case 'F':
+                    result = fkiab::json_number_double((double)env->CallStaticFloatMethodA(cls, mid, jvp));
+                    break;
+                case 'S':
+                    snprintf(num, sizeof(num), "%d", (int)env->CallStaticShortMethodA(cls, mid, jvp));
+                    result = num;
+                    break;
+                case 'B':
+                    snprintf(num, sizeof(num), "%d", (int)env->CallStaticByteMethodA(cls, mid, jvp));
+                    result = num;
+                    break;
+                case 'C':
+                    snprintf(num, sizeof(num), "%d", (int)env->CallStaticCharMethodA(cls, mid, jvp));
+                    result = num;
+                    break;
+                case 'L': case '[': {
+                    jobject r = env->CallStaticObjectMethodA(cls, mid, jvp);
+                    result = jobj_result(env, r);
+                    if (r) env->DeleteLocalRef(r);
+                    break;
+                }
+                default: result = "null"; break;
+            }
+            if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
         }
     }
 
-    jmethodID mid = env->GetStaticMethodID(cls, name, sig);
-    flog("callStaticJson: mid=%p\n", (void *)mid);
-    if (!mid) { env->ExceptionClear(); }
-
-    char result[32] = "null";
-    if (mid) {
-        switch (rt) {
-            case 'V':
-                env->CallStaticVoidMethodA(cls, mid, jv);
-                strcpy(result, "null");
-                break;
-            case 'Z': snprintf(result, sizeof(result), "%s",
-                env->CallStaticBooleanMethodA(cls, mid, jv) ? "true" : "false"); break;
-            case 'I': {
-                jint rv = env->CallStaticIntMethodA(cls, mid, jv);
-                flog("callStaticJson: CallStaticIntMethodA returned %d\n", (int)rv);
-                snprintf(result, sizeof(result), "%d", (int)rv);
-                break;
-            }
-            case 'J': snprintf(result, sizeof(result), "%lld",
-                (long long)env->CallStaticLongMethodA(cls, mid, jv)); break;
-            case 'D': snprintf(result, sizeof(result), "%g",
-                env->CallStaticDoubleMethodA(cls, mid, jv)); break;
-            case 'F': snprintf(result, sizeof(result), "%g",
-                (double)env->CallStaticFloatMethodA(cls, mid, jv)); break;
-            case 'S': snprintf(result, sizeof(result), "%d",
-                (int)env->CallStaticShortMethodA(cls, mid, jv)); break;
-            case 'B': snprintf(result, sizeof(result), "%d",
-                (int)env->CallStaticByteMethodA(cls, mid, jv)); break;
-            case 'C': snprintf(result, sizeof(result), "%d",
-                (int)env->CallStaticCharMethodA(cls, mid, jv)); break;
-            case 'L': case '[': {
-                jobject r = env->CallStaticObjectMethodA(cls, mid, jv);
-                if (env->ExceptionCheck()) {
-                    jobject exc = env->ExceptionOccurred();
-                    env->ExceptionClear();
-                    char en[128] = "?";
-                    if (exc) {
-                        jclass ec = env->GetObjectClass(exc);
-                        jmethodID gn = ec ? env->GetMethodID(ec, "getName", "()Ljava/lang/String;") : nullptr;
-                        if (gn) {
-                            jstring jn = (jstring)env->CallObjectMethod(exc, gn);
-                            if (!env->ExceptionCheck() && jn) {
-                                const char *s = env->GetStringUTFChars(jn, nullptr);
-                                snprintf(en, sizeof(en), "%s", s ? s : "?");
-                                if (s) env->ReleaseStringUTFChars(jn, s);
-                            }
-                            env->ExceptionClear();
-                        }
-                        if (ec) env->DeleteLocalRef(ec);
-                        env->DeleteLocalRef(exc);
-                    }
-                    flog("callStaticJson: EXCEPTION %s\n", en);
-                    strcpy(result, "null");
-                }
-                else if (!r) { flog("callStaticJson: null result\n"); strcpy(result, "null"); }
-                else {
-                    jclass strCls = env->FindClass("java/lang/String");
-                    if (env->IsInstanceOf(r, strCls)) {
-                        const char *s = env->GetStringUTFChars((jstring)r, nullptr);
-                        char esc[512];
-                        size_t ei = 0;
-                        esc[ei++] = '"';
-                        for (const char *q = s ? s : ""; *q && ei < sizeof(esc) - 3; q++) {
-                            if (*q == '"' || *q == '\\') esc[ei++] = '\\';
-                            esc[ei++] = *q;
-                        }
-                        esc[ei++] = '"';
-                        esc[ei] = 0;
-                        if (s) env->ReleaseStringUTFChars((jstring)r, s);
-                        snprintf(result, sizeof(result), "%s", esc);
-                    } else {
-                        jobject g = JB_newGlobal(r);
-                        snprintf(result, sizeof(result), "{\"$h\":\"0x%p\"}", (void *)g);
-                    }
-                    if (strCls) env->DeleteLocalRef(strCls);
-                    env->DeleteLocalRef(r);
-                }
-                break;
-            }
-            default: strcpy(result, "null"); break;
-        }
-        if (env->ExceptionCheck()) { env->ExceptionClear(); }
-    }
-
-    delete[] locals;
-    delete[] jv;
-    // Leak boxed globals on purpose â€” JB_newGlobal tracked refs are released
-    // by JS glue via jb_release; for freshly-created strings from args we
-    // just drop them (small one-shot leak per call, acceptable for now).
-    // free_args_array(boxed, boxedCreated, n);  // was crashing in cleanup
-    (void)boxedCreated;
-
-    char out[600];
-    snprintf(out, sizeof(out), "%s", result);
     env->PopLocalFrame(nullptr);
-    flog("callStaticJson: returning %s\n", out);
-    return dup_cstr(out);
+    flog("callStaticJson: returning len=%zu\n", result.size());
+    return dup_cstr(result.c_str());
 }
 
 JB_EXPORT char *jb_callVirtualJson(jobject obj, const char *name, const char *sig,
                                    const char *argsJson) {
-    // Same dispatch pattern as callStatic but instance methods.
     JNIEnv *env = jenv();
-    if (!env || !obj || !sig) return dup_cstr("null");
-    std::vector<char> types = sig_arg_types(sig);
-    int n = 0;
-    bool *boxedCreated = nullptr;
-    jobject *boxed = parse_args_array(argsJson, types, env, &n, &boxedCreated);
+    if (!env || !obj || !name || !sig) return dup_cstr("null");
 
-    jclass cls = env->GetObjectClass(obj);
-    jobject *locals = new jobject[n];
-    for (int i = 0; i < n; i++) locals[i] = boxed[i] ? env->NewLocalRef(boxed[i]) : nullptr;
-
-    jvalue *jv = new jvalue[n];
-    for (int i = 0; i < n; i++) {
-        if (types[i] == 'L' || types[i] == '[') jv[i].l = locals[i];
-        else if (types[i] == 'Z') jv[i].z = locals[i] ? env->CallBooleanMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "booleanValue", "()Z")) : JNI_FALSE;
-        else if (types[i] == 'I') jv[i].i = locals[i] ? env->CallIntMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "intValue", "()I")) : 0;
-        else if (types[i] == 'J') jv[i].j = locals[i] ? env->CallLongMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "longValue", "()J")) : 0;
-        else if (types[i] == 'D') jv[i].d = locals[i] ? env->CallDoubleMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "doubleValue", "()D")) : 0.0;
-        else if (types[i] == 'F') jv[i].f = locals[i] ? env->CallFloatMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "floatValue", "()F")) : 0.0f;
-        else if (types[i] == 'S') jv[i].s = locals[i] ? env->CallShortMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "shortValue", "()S")) : 0;
-        else if (types[i] == 'B') jv[i].b = locals[i] ? env->CallByteMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "byteValue", "()B")) : 0;
-        else if (types[i] == 'C') jv[i].c = locals[i] ? env->CallCharMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "charValue", "()C")) : 0;
-    }
-
+    std::vector<char> types;
     char rt = 0;
+    if (!sig_arg_types(sig, types, &rt)) {
+        flog("callVirtualJson: invalid sig %s\n", sig);
+        return dup_cstr("null");
+    }
+
+    if (env->PushLocalFrame(64 + (jint)types.size() * 2) != 0) return dup_cstr("null");
+
+    std::string result = "null";
     {
-        const char *rp = strrchr(sig, ')');
-        rt = rp ? rp[1] : sig[strlen(sig) - 1];
-    }
-    jmethodID mid = env->GetMethodID(cls, name, sig);
-    if (!mid) env->ExceptionClear();
-
-    char result[512] = "null";
-    if (mid) {
-        switch (rt) {
-            case 'V': env->CallVoidMethodA(obj, mid, jv); strcpy(result, "null"); break;
-            case 'Z': snprintf(result, sizeof(result), "%s",
-                env->CallBooleanMethodA(obj, mid, jv) ? "true" : "false"); break;
-            case 'I': snprintf(result, sizeof(result), "%d", (int)env->CallIntMethodA(obj, mid, jv)); break;
-            case 'J': snprintf(result, sizeof(result), "%lld", (long long)env->CallLongMethodA(obj, mid, jv)); break;
-            case 'D': snprintf(result, sizeof(result), "%g", env->CallDoubleMethodA(obj, mid, jv)); break;
-            case 'F': snprintf(result, sizeof(result), "%g", (double)env->CallFloatMethodA(obj, mid, jv)); break;
-            case 'S': snprintf(result, sizeof(result), "%d", (int)env->CallShortMethodA(obj, mid, jv)); break;
-            case 'B': snprintf(result, sizeof(result), "%d", (int)env->CallByteMethodA(obj, mid, jv)); break;
-            case 'C': snprintf(result, sizeof(result), "%d", (int)env->CallCharMethodA(obj, mid, jv)); break;
-            case 'L': case '[': {
-                jobject r = env->CallObjectMethodA(obj, mid, jv);
-                jobj_result(env, r, result, sizeof(result));
-                if (r) env->DeleteLocalRef(r);
-                break;
-            }
-            default: break;
+        ParsedArgs parsed;
+        if (!parse_args_array(argsJson, types, env, parsed)) {
+            flog("callVirtualJson: parse_args_array failed (expected %zu args)\n", types.size());
+            env->PopLocalFrame(nullptr);
+            return dup_cstr("null");
         }
-        if (env->ExceptionCheck()) { env->ExceptionClear(); snprintf(result, sizeof(result), "null"); }
-    }
-    for (int i = 0; i < n; i++) if (locals[i]) env->DeleteLocalRef(locals[i]);
-    delete[] locals;
-    delete[] jv;
-    if (boxed) free_args_array(boxed, boxedCreated, n);
-    env->DeleteLocalRef(cls);
 
-    return dup_cstr(result);
+        jclass cls = env->GetObjectClass(obj);
+        std::vector<jobject> locals;
+        std::vector<jvalue> jv;
+        unbox_jvalues(env, types, parsed, locals, jv);
+
+        jmethodID mid = cls ? env->GetMethodID(cls, name, sig) : nullptr;
+        if (!mid) env->ExceptionClear();
+
+        if (mid) {
+            const jvalue *jvp = jv.empty() ? nullptr : jv.data();
+            char num[64];
+            switch (rt) {
+                case 'V': env->CallVoidMethodA(obj, mid, jvp); result = "null"; break;
+                case 'Z': result = env->CallBooleanMethodA(obj, mid, jvp) ? "true" : "false"; break;
+                case 'I': snprintf(num, sizeof(num), "%d", (int)env->CallIntMethodA(obj, mid, jvp)); result = num; break;
+                case 'J': snprintf(num, sizeof(num), "%lld", (long long)env->CallLongMethodA(obj, mid, jvp)); result = num; break;
+                case 'D': result = fkiab::json_number_double(env->CallDoubleMethodA(obj, mid, jvp)); break;
+                case 'F': result = fkiab::json_number_double((double)env->CallFloatMethodA(obj, mid, jvp)); break;
+                case 'S': snprintf(num, sizeof(num), "%d", (int)env->CallShortMethodA(obj, mid, jvp)); result = num; break;
+                case 'B': snprintf(num, sizeof(num), "%d", (int)env->CallByteMethodA(obj, mid, jvp)); result = num; break;
+                case 'C': snprintf(num, sizeof(num), "%d", (int)env->CallCharMethodA(obj, mid, jvp)); result = num; break;
+                case 'L': case '[': {
+                    jobject r = env->CallObjectMethodA(obj, mid, jvp);
+                    result = jobj_result(env, r);
+                    if (r) env->DeleteLocalRef(r);
+                    break;
+                }
+                default: break;
+            }
+            if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
+        }
+        if (cls) env->DeleteLocalRef(cls);
+    }
+
+    env->PopLocalFrame(nullptr);
+    return dup_cstr(result.c_str());
 }
 
 JB_EXPORT char *jb_newObjectJson(jclass cls, const char *sig, const char *argsJson) {
     JNIEnv *env = jenv();
     if (!env || !cls || !sig) return dup_cstr("null");
-    std::vector<char> types = sig_arg_types(sig);
-    int n = 0;
-    bool *boxedCreated = nullptr;
-    jobject *boxed = parse_args_array(argsJson, types, env, &n, &boxedCreated);
 
-    jobject *locals = new jobject[n];
-    for (int i = 0; i < n; i++) locals[i] = boxed[i] ? env->NewLocalRef(boxed[i]) : nullptr;
-    jvalue *jv = new jvalue[n];
-    for (int i = 0; i < n; i++) {
-        if (types[i] == 'L' || types[i] == '[') jv[i].l = locals[i];
-        else if (types[i] == 'Z') jv[i].z = locals[i] ? env->CallBooleanMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "booleanValue", "()Z")) : JNI_FALSE;
-        else if (types[i] == 'I') jv[i].i = locals[i] ? env->CallIntMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "intValue", "()I")) : 0;
-        else if (types[i] == 'J') jv[i].j = locals[i] ? env->CallLongMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "longValue", "()J")) : 0;
-        else if (types[i] == 'D') jv[i].d = locals[i] ? env->CallDoubleMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "doubleValue", "()D")) : 0.0;
-        else if (types[i] == 'F') jv[i].f = locals[i] ? env->CallFloatMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "floatValue", "()F")) : 0.0f;
-        else if (types[i] == 'S') jv[i].s = locals[i] ? env->CallShortMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "shortValue", "()S")) : 0;
-        else if (types[i] == 'B') jv[i].b = locals[i] ? env->CallByteMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "byteValue", "()B")) : 0;
-        else if (types[i] == 'C') jv[i].c = locals[i] ? env->CallCharMethod(locals[i], env->GetMethodID(env->GetObjectClass(locals[i]), "charValue", "()C")) : 0;
+    std::vector<char> types;
+    if (!sig_arg_types(sig, types)) {
+        flog("newObjectJson: invalid sig %s\n", sig);
+        return dup_cstr("null");
     }
 
-    jmethodID ctor = env->GetMethodID(cls, "<init>", sig);
-    if (!ctor) env->ExceptionClear();
+    if (env->PushLocalFrame(64 + (jint)types.size() * 2) != 0) return dup_cstr("null");
 
-    char result[512] = "null";
-    if (ctor) {
-        jobject obj = env->NewObjectA(cls, ctor, jv);
-        if (env->ExceptionCheck() || !obj) {
-            env->ExceptionClear();
-            strcpy(result, "null");
-        } else {
-            jobject g = JB_newGlobal(obj);
-            if (g) snprintf(result, sizeof(result), "{\"$h\":\"0x%p\"}", (void *)g);
-            env->DeleteLocalRef(obj);
+    std::string result = "null";
+    {
+        ParsedArgs parsed;
+        if (!parse_args_array(argsJson, types, env, parsed)) {
+            flog("newObjectJson: parse_args_array failed (expected %zu args)\n", types.size());
+            env->PopLocalFrame(nullptr);
+            return dup_cstr("null");
+        }
+
+        std::vector<jobject> locals;
+        std::vector<jvalue> jv;
+        unbox_jvalues(env, types, parsed, locals, jv);
+
+        jmethodID ctor = env->GetMethodID(cls, "<init>", sig);
+        if (!ctor) env->ExceptionClear();
+
+        if (ctor) {
+            const jvalue *jvp = jv.empty() ? nullptr : jv.data();
+            jobject obj = env->NewObjectA(cls, ctor, jvp);
+            if (env->ExceptionCheck() || !obj) {
+                env->ExceptionClear();
+                result = "null";
+            } else {
+                jobject g = JB_newGlobal(obj);
+                if (g) {
+                    char hbuf[48];
+                    snprintf(hbuf, sizeof(hbuf), "{\"$h\":\"0x%p\"}", (void *)g);
+                    result = hbuf;
+                }
+                env->DeleteLocalRef(obj);
+            }
         }
     }
-    for (int i = 0; i < n; i++) if (locals[i]) env->DeleteLocalRef(locals[i]);
-    delete[] locals;
-    delete[] jv;
-    if (boxed) free_args_array(boxed, boxedCreated, n);
 
-    return dup_cstr(result);
+    env->PopLocalFrame(nullptr);
+    return dup_cstr(result.c_str());
 }
 
 // ---- Field JSON access ----
 JB_EXPORT char *jb_getFieldJson(jobject obj, const char *name, const char *sig) {
     JNIEnv *env = jenv();
-    if (!env || !obj || !sig) return dup_cstr("null");
+    if (!env || !obj || !name || !sig) return dup_cstr("null");
     jclass cls = env->GetObjectClass(obj);
     jfieldID fid = env->GetFieldID(cls, name, sig);
     if (!fid) { env->ExceptionClear(); env->DeleteLocalRef(cls); return dup_cstr("null"); }
-    char result[512] = "null";
+    std::string result = "null";
+    char num[64];
     char t = sig[0];
     switch (t) {
-        case 'Z': snprintf(result, sizeof(result), "%s", env->GetBooleanField(obj, fid) ? "true" : "false"); break;
-        case 'I': snprintf(result, sizeof(result), "%d", (int)env->GetIntField(obj, fid)); break;
-        case 'J': snprintf(result, sizeof(result), "%lld", (long long)env->GetLongField(obj, fid)); break;
-        case 'D': snprintf(result, sizeof(result), "%g", env->GetDoubleField(obj, fid)); break;
-        case 'F': snprintf(result, sizeof(result), "%g", (double)env->GetFloatField(obj, fid)); break;
-        case 'S': snprintf(result, sizeof(result), "%d", (int)env->GetShortField(obj, fid)); break;
-        case 'B': snprintf(result, sizeof(result), "%d", (int)env->GetByteField(obj, fid)); break;
-        case 'C': snprintf(result, sizeof(result), "%d", (int)env->GetCharField(obj, fid)); break;
+        case 'Z': result = env->GetBooleanField(obj, fid) ? "true" : "false"; break;
+        case 'I': snprintf(num, sizeof(num), "%d", (int)env->GetIntField(obj, fid)); result = num; break;
+        case 'J': snprintf(num, sizeof(num), "%lld", (long long)env->GetLongField(obj, fid)); result = num; break;
+        case 'D': result = fkiab::json_number_double(env->GetDoubleField(obj, fid)); break;
+        case 'F': result = fkiab::json_number_double((double)env->GetFloatField(obj, fid)); break;
+        case 'S': snprintf(num, sizeof(num), "%d", (int)env->GetShortField(obj, fid)); result = num; break;
+        case 'B': snprintf(num, sizeof(num), "%d", (int)env->GetByteField(obj, fid)); result = num; break;
+        case 'C': snprintf(num, sizeof(num), "%d", (int)env->GetCharField(obj, fid)); result = num; break;
         default: {
             jobject r = env->GetObjectField(obj, fid);
-            jobj_result(env, r, result, sizeof(result));
+            result = jobj_result(env, r);
             if (r) env->DeleteLocalRef(r);
             break;
         }
     }
-    if (env->ExceptionCheck()) { env->ExceptionClear(); snprintf(result, sizeof(result), "null"); }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
     env->DeleteLocalRef(cls);
-    return dup_cstr(result);
+    return dup_cstr(result.c_str());
 }
 
 JB_EXPORT bool jb_setFieldJson(jobject obj, const char *name, const char *sig,
                                const char *json) {
     JNIEnv *env = jenv();
-    if (!env || !obj || !sig || !json) return false;
+    if (!env || !obj || !name || !sig || !json) return false;
     jclass cls = env->GetObjectClass(obj);
     jfieldID fid = env->GetFieldID(cls, name, sig);
     if (!fid) { env->ExceptionClear(); env->DeleteLocalRef(cls); return false; }
@@ -1279,29 +1290,30 @@ JB_EXPORT bool jb_setFieldJson(jobject obj, const char *name, const char *sig,
 
 JB_EXPORT char *jb_getStaticFieldJson(jclass cls, const char *name, const char *sig) {
     JNIEnv *env = jenv();
-    if (!env || !cls || !sig) return dup_cstr("null");
+    if (!env || !cls || !name || !sig) return dup_cstr("null");
     jfieldID fid = env->GetStaticFieldID(cls, name, sig);
     if (!fid) { env->ExceptionClear(); return dup_cstr("null"); }
-    char result[512] = "null";
+    std::string result = "null";
+    char num[64];
     char t = sig[0];
     switch (t) {
-        case 'Z': snprintf(result, sizeof(result), "%s", env->GetStaticBooleanField(cls, fid) ? "true" : "false"); break;
-        case 'I': snprintf(result, sizeof(result), "%d", (int)env->GetStaticIntField(cls, fid)); break;
-        case 'J': snprintf(result, sizeof(result), "%lld", (long long)env->GetStaticLongField(cls, fid)); break;
-        case 'D': snprintf(result, sizeof(result), "%g", env->GetStaticDoubleField(cls, fid)); break;
-        case 'F': snprintf(result, sizeof(result), "%g", (double)env->GetStaticFloatField(cls, fid)); break;
-        case 'S': snprintf(result, sizeof(result), "%d", (int)env->GetStaticShortField(cls, fid)); break;
-        case 'B': snprintf(result, sizeof(result), "%d", (int)env->GetStaticByteField(cls, fid)); break;
-        case 'C': snprintf(result, sizeof(result), "%d", (int)env->GetStaticCharField(cls, fid)); break;
+        case 'Z': result = env->GetStaticBooleanField(cls, fid) ? "true" : "false"; break;
+        case 'I': snprintf(num, sizeof(num), "%d", (int)env->GetStaticIntField(cls, fid)); result = num; break;
+        case 'J': snprintf(num, sizeof(num), "%lld", (long long)env->GetStaticLongField(cls, fid)); result = num; break;
+        case 'D': result = fkiab::json_number_double(env->GetStaticDoubleField(cls, fid)); break;
+        case 'F': result = fkiab::json_number_double((double)env->GetStaticFloatField(cls, fid)); break;
+        case 'S': snprintf(num, sizeof(num), "%d", (int)env->GetStaticShortField(cls, fid)); result = num; break;
+        case 'B': snprintf(num, sizeof(num), "%d", (int)env->GetStaticByteField(cls, fid)); result = num; break;
+        case 'C': snprintf(num, sizeof(num), "%d", (int)env->GetStaticCharField(cls, fid)); result = num; break;
         default: {
             jobject r = env->GetStaticObjectField(cls, fid);
-            jobj_result(env, r, result, sizeof(result));
+            result = jobj_result(env, r);
             if (r) env->DeleteLocalRef(r);
             break;
         }
     }
-    if (env->ExceptionCheck()) { env->ExceptionClear(); snprintf(result, sizeof(result), "null"); }
-    return dup_cstr(result);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); result = "null"; }
+    return dup_cstr(result.c_str());
 }
 
 JB_EXPORT bool jb_setStaticFieldJson(jclass cls, const char *name, const char *sig,
@@ -1350,7 +1362,8 @@ JB_EXPORT const char *jb_exportsJson(void) {
             "\"newObjectJson\":\"%p\",\"getFieldJson\":\"%p\",\"setFieldJson\":\"%p\","
             "\"getStaticFieldJson\":\"%p\",\"setStaticFieldJson\":\"%p\","
             "\"newArrayJson\":\"%p\","
-            "\"release\":\"%p\",\"sigOf\":\"%p\"}",
+            "\"release\":\"%p\",\"sigOf\":\"%p\","
+            "\"isSameObject\":\"%p\",\"newGlobalRef\":\"%p\",\"superclassName\":\"%p\"}",
             (void *)jb_freeStr, (void *)jb_findClass, (void *)jb_methodsJson,
             (void *)jb_fieldsJson, (void *)jb_hookMethodJs, (void *)jb_hookConstructorJs,
             (void *)jb_unhook, (void *)jb_argsToJson, (void *)jb_setArgJson,
@@ -1359,7 +1372,9 @@ JB_EXPORT const char *jb_exportsJson(void) {
             (void *)jb_newObjectJson, (void *)jb_getFieldJson, (void *)jb_setFieldJson,
             (void *)jb_getStaticFieldJson, (void *)jb_setStaticFieldJson,
             (void *)jb_newArrayJson,
-            (void *)jb_release, (void *)jb_sigOf);
+            (void *)jb_release, (void *)jb_sigOf,
+            (void *)jb_isSameObject, (void *)jb_newGlobalRef,
+            (void *)jb_superclassName);
         init = true;
     }
     return buf;

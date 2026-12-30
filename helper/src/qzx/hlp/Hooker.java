@@ -5,9 +5,10 @@ import java.lang.reflect.Method;
 
 public class Hooker {
     public static final Object ORIG = new Object();
-    public Method backup;
+    public volatile Method backup;
     public int hookId;
     public boolean isStatic;
+    public char returnType = 'V';
 
     public static native Object onCall(int hookId, Object[] args);
 
@@ -23,20 +24,50 @@ public class Hooker {
         IabModule.start(apkPaths, appCl, app);
     }
 
+    private Object defaultReturnValue() {
+        switch (returnType) {
+            case 'Z': return Boolean.FALSE;
+            case 'B': return (byte) 0;
+            case 'C': return (char) 0;
+            case 'S': return (short) 0;
+            case 'I': return 0;
+            case 'J': return 0L;
+            case 'F': return 0.0f;
+            case 'D': return 0.0d;
+            default:  return null;
+        }
+    }
+
     public Object callback(Object[] args) throws Throwable {
+        // Native side guarantee (jni/java_bridge.cpp, Hooker_onCall): onCall
+        // does not return ORIG until entry->backup is published AND the
+        // Hooker.backup field has been set, so `backup` is non-null here.
+        // The install latch is why the old spin-wait is gone: an early call
+        // blocks in onCall and then runs the real original, instead of
+        // falling through to a fabricated default return.
         Object r = onCall(hookId, args);
         if (r != ORIG) return r;
+
         Method b = backup;
-        // The hook trampoline can become live an instant before the bridge
-        // stores the backup Method on this instance; spin briefly so we
-        // never observe backup==null after onCall returned ORIG.
-        for (int i = 0; b == null && i < 100000; i++) {
-            Thread.yield();
-            b = backup;
+        if (b == null) {
+            // Unreachable by construction. If it ever happens, run the app's
+            // method as a no-op would be wrong, but so would recursing into a
+            // null Method; log once and return the type's zero/null so the
+            // app at least sees a defined value.
+            log("Hooker[" + hookId + "]: INVARIANT BROKEN, backup null after onCall returned ORIG");
+            return defaultReturnValue();
         }
-        if (b == null) return null;
         try {
             if (isStatic) return b.invoke(null, args);
+            if (args == null || args.length == 0) {
+                // Unreachable: a non-static hook frame always carries `this`
+                // at slot 0 (lsplant.cc pushes the receiver for every
+                // !is_static target). Guard anyway so a bug there becomes a
+                // log line instead of an ArrayIndexOutOfBoundsException thrown
+                // out of a hooked ART frame.
+                log("Hooker[" + hookId + "]: instance hook with empty args array");
+                return defaultReturnValue();
+            }
             Object recv = args[0];
             Object[] rest = new Object[args.length - 1];
             System.arraycopy(args, 1, rest, 0, rest.length);

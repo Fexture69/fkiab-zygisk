@@ -18,10 +18,15 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 // Port of the anonymous `object : Binder(), IInterface` from
 // MainModule.hookOnServiceConnected — the fake IInAppBillingService binder.
 public final class FakeBinder extends Binder implements IInterface {
+
+    // Monotonic request code generator so concurrent buy intents never collide
+    // or overwrite each other's purchase payload in PendingIntent.
+    private static final AtomicInteger sNextRequestCode = new AtomicInteger(1001);
 
     private final IBinder realBinder;
     private final Application app;
@@ -120,9 +125,10 @@ public final class FakeBinder extends Binder implements IInterface {
                     intent.putExtra(Strings.data(), dataString);
                     intent.putExtra(Strings.signature(), signature);
 
+                    int requestCode = sNextRequestCode.getAndIncrement();
                     PendingIntent fakePendingIntent = PendingIntent.getActivity(
-                            app, 1001, intent,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                            app, requestCode, intent,
+                            PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
 
                     Bundle b = new Bundle();
                     b.putInt(Strings.RESPONSE_CODE(), 0);
