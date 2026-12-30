@@ -41,6 +41,10 @@ script for the same app both run, bundled first. The catch-all
 `disabled.txt` — one script name per line — that switches individual
 scripts off.
 
+See [SCRIPTING.md](SCRIPTING.md) for the full scripting reference
+(isolated execution, Java bridge API, avoiding ART self-recursion, lazy
+`Il2Cpp` loading, and `billing_enabled`).
+
 Scripts carry their metadata in a comment block at the top — the same
 format the FKIAB Xposed repo uses:
 

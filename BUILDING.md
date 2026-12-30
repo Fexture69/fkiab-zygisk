@@ -7,7 +7,7 @@ and builds on its own with `app\gradlew.bat`.
 ## Get the source
 
 ```powershell
-git clone git@github.com:staleroot/fkiab-zygisk.git
+git clone https://github.com/staleroot/fkiab-zygisk.git
 cd fkiab-zygisk
 # init only the submodules the build needs (lsplant's test-only
 # lsparself/lsprism are unreachable and not required):
@@ -80,6 +80,25 @@ Debug builds log under `FKIAB-ZYGISK` (loader, allowlist decisions, hooks) and
 `FKIAB-JS` (script console output), and write
 `<app data dir>/files/fkiab-zygisk.log`. Release builds log nothing native by
 design; only script console output stays visible.
+
+## Unit tests
+
+Host-runnable unit tests live in `tests/` (compiled with `g++ -std=c++20` using
+`tests/stubs/`), and companion app unit tests live in `app/`:
+
+```bash
+# Native unit tests (Bash / MSYS2 / Linux):
+g++ -std=c++20 -Ijni -Ijni/include -Itests/stubs tests/test_native_core.cpp jni/config.cpp -o /tmp/test_native_core && /tmp/test_native_core
+g++ -std=c++20 -D__cxa_atexit=test_cxa_atexit -D__cxa_finalize=test_cxa_finalize jni/atexit.cpp tests/test_atexit.cpp -o /tmp/test_atexit && /tmp/test_atexit
+g++ -std=c++20 -Ijni -Itests/stubs tests/test_sysapp.cpp jni/sysapp.cpp -o /tmp/test_sysapp && /tmp/test_sysapp
+```
+
+```powershell
+# Companion app unit tests (Windows):
+cd app; .\gradlew.bat testDebugUnitTest; cd ..
+# Linux / macOS / CI:
+# cd app && ./gradlew testDebugUnitTest
+```
 
 ## Tested
 
